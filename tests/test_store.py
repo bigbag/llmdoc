@@ -2,6 +2,7 @@
 
 import sqlite3
 from contextlib import closing
+from datetime import timedelta
 
 import pytest
 
@@ -23,6 +24,7 @@ def test_partial_refresh(store, sample_sources):
     source = sample_sources[0]
     store.publish([batch(source, {"a": "original", "b": "cached", "c": "obsolete"})])
     previous = store.stats()[0].last_updated
+    assert previous.utcoffset() == timedelta(0)
     result = store.publish([batch(source, {"a": "changed"}, ["timeout: b"])])
     assert result.errors == ["timeout: b"]
     assert result.refreshed_count == 1
@@ -131,6 +133,50 @@ def test_limit_counts_unique_urls_in_rank_order(store, sample_sources):
     )
     hits = store.search("quartz", 2, None)
     assert [(hit.url, hit.source) for hit in hits] == [("long", first.name), ("shared", first.name)]
+
+
+def test_tied_chunks_keep_best_unique_urls(store, sample_sources):
+    first, second = sample_sources
+    pages = {f"page-{i:03}": "quartz" for i in range(200, 0, -1)}
+    store.publish([batch(second, pages), batch(first, {"page-199": "quartz", "page-200": "quartz"})])
+    hits = store.search("quartz", 3, None)
+    assert [(hit.url, hit.source) for hit in hits] == [
+        ("page-199", first.name),
+        ("page-200", first.name),
+        ("page-001", second.name),
+    ]
+
+
+def test_canonical_search_preserves_original_passage(store, sample_sources):
+    text = "가" + " rest" * 45
+    store.publish([batch(sample_sources[0], {"original": text})])
+    for query in ("가", "가"):
+        assert store.search(query, 1, None)[0].snippet == text[:200] + "..."
+        excerpt = store.get_doc_excerpt("original", query, 1, 0).excerpts[0]
+        assert (excerpt.content, excerpt.start_pos, excerpt.end_pos) == (text, 0, len(text))
+
+
+@pytest.mark.parametrize(
+    ("prefix", "passage"),
+    [("", "café\x00quartz"), ("x\x00" + "y" * 510 + "\n\n", "quartz " + "字" * 210)],
+)
+def test_snippet_preserves_text_across_nul(store, sample_sources, prefix, passage):
+    first, second = sample_sources
+    store.publish([batch(first, {"shared": "different"}), batch(second, {"shared": prefix + passage})])
+    hit = store.search("quartz", 1, second.name)[0]
+    assert hit.snippet == passage[:200] + ("..." if len(passage) > 200 else "")
+
+
+def test_existing_cache_repairs_search_without_fetching(store, sample_config, sample_sources):
+    store.publish([batch(sample_sources[0], {"original": "가"})])
+    with closing(sqlite3.connect(sample_config.db_path)) as db, db:
+        db.execute("PRAGMA user_version=1")
+        db.execute("UPDATE chunks SET content='가'")
+        db.execute("INSERT INTO chunks(content, doc_id, start_pos, end_pos) SELECT '  ', id, 0, 2 FROM documents")
+    upgraded = DocumentStore(sample_config)
+    assert upgraded.counts() == (1, 1)
+    assert upgraded.search("가", 1, None)[0].url == "original"
+    assert upgraded.get_doc("original", 0, 20).content == "가"
 
 
 def test_decomposed_accents(store, sample_sources):

@@ -6,11 +6,10 @@ import sqlite3
 import unicodedata
 from collections.abc import Iterator
 from contextlib import closing, contextmanager, suppress
-from datetime import datetime
-from itertools import groupby
-from operator import itemgetter
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import NamedTuple
 
 from .config import Config
 from .fetcher import SourceBatch
@@ -26,7 +25,7 @@ from .models import (
 )
 
 APP_ID = 0x4C4C4D44
-VERSION = 1
+VERSION = 2
 
 STOPWORDS = frozenset(
     [
@@ -170,10 +169,53 @@ def _initialize(path: Path) -> None:
             path.hardlink_to(candidate)
 
 
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text)
+
+
+def _upgrade_chunks(db: sqlite3.Connection) -> None:
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute("PRAGMA user_version").fetchone()[0] != 1:
+            return
+        db.create_function("nfc", 1, _nfc)
+        db.create_function("is_blank", 1, str.isspace)
+        db.execute("DELETE FROM chunks WHERE is_blank(content)")
+        db.execute("UPDATE chunks SET content=nfc(content) WHERE content!=nfc(content)")
+        db.execute(f"PRAGMA user_version={VERSION}")
+
+
 def _match(query: str) -> str:
-    query = unicodedata.normalize("NFC", query)
-    words = re.findall(r"[^\W_]+", query)
+    words = re.findall(r"[^\W_]+", _nfc(query))
     return " OR ".join(f'"{word}"' for word in words if word.lower() not in STOPWORDS)
+
+
+class _Hit(NamedTuple):
+    rank: float
+    priority: int
+    url: str
+    rowid: int
+
+
+def _top_hits(rows: sqlite3.Cursor, limit: int) -> list[_Hit]:
+    best: dict[str, _Hit] = {}
+    cutoff = None
+    for row in rows:
+        hit = _Hit(*row)
+        # FTS5 orders by rank only. Finish the last tie without storing the whole group.
+        if cutoff is not None and hit.rank > cutoff.rank:
+            break
+        if cutoff is not None and hit >= cutoff:
+            continue
+        if hit.url in best:
+            if hit >= best[hit.url]:
+                continue
+        elif cutoff is not None:
+            del best[cutoff.url]
+        best[hit.url] = hit
+        if len(best) == limit:
+            cutoff = max(best.values())
+    return sorted(best.values())
 
 
 class DocumentStore:
@@ -194,12 +236,12 @@ class DocumentStore:
             if not self.path.exists():
                 _initialize(self.path)
             with closing(sqlite3.connect(self.path)) as db:
-                if (
-                    db.execute("PRAGMA application_id").fetchone()[0] != APP_ID
-                    or db.execute("PRAGMA user_version").fetchone()[0] != VERSION
-                ):
+                version = db.execute("PRAGMA user_version").fetchone()[0]
+                if db.execute("PRAGMA application_id").fetchone()[0] != APP_ID or version not in (1, VERSION):
                     raise ValueError(message)
                 db.execute("SELECT rowid FROM chunks LIMIT 0")
+                if version == 1:
+                    _upgrade_chunks(db)
         except sqlite3.OperationalError as exc:
             if "no such module: fts5" in str(exc):
                 raise RuntimeError("LLMDoc needs SQLite with FTS5 enabled") from exc
@@ -272,13 +314,13 @@ class DocumentStore:
             ).lastrowid
             db.executemany(
                 "INSERT INTO chunks(content, doc_id, start_pos, end_pos) VALUES (?,?,?,?)",
-                ((page.content[start:end], doc_id, start, end) for start, end in chunk_ranges(page.content)),
+                ((_nfc(page.content[start:end]), doc_id, start, end) for start, end in chunk_ranges(page.content)),
             )
         if not batch.errors:
             if existing:
                 db.executemany("DELETE FROM documents WHERE id=?", ((row["id"],) for row in existing.values()))
                 obsolete = True
-            db.execute("UPDATE sources SET last_updated=? WHERE id=?", (datetime.now().isoformat(), source_id))
+            db.execute("UPDATE sources SET last_updated=? WHERE id=?", (datetime.now(UTC).isoformat(), source_id))
         return obsolete
 
     def publish(self, batches: list[SourceBatch]) -> RefreshResult:
@@ -309,38 +351,45 @@ class DocumentStore:
 
     def search(self, query: str, limit: int, source: str | None) -> list[SearchResultItem]:
         match = _match(query)
-        if not match:
+        if not match or limit <= 0:
             return []
         with self._transaction() as db:
             rows = db.execute(
                 self._scope
                 + """
-                SELECT d.url, d.title, a.name, a.url AS source_url, a.priority, chunks.rowid, chunks.content, chunks.rank
+                SELECT chunks.rank, a.priority, d.url, chunks.rowid
                 FROM chunks JOIN documents d ON d.id=chunks.doc_id JOIN active a ON a.id=d.source_id
                 WHERE chunks MATCH ? AND (? IS NULL OR a.name=?)
                 ORDER BY chunks.rank
             """,
                 (*self._params, match, source, source),
             )
-            hits: dict[str, SearchResultItem] = {}
-            # FTS5 can sort by rank alone. Resolve ties only for the ranks we read.
-            for _, tied in groupby(rows, itemgetter("rank")):
-                for row in sorted(tied, key=itemgetter("priority", "url", "rowid")):
-                    url = row["url"]
-                    if url in hits:
-                        continue
-                    text = row["content"]
-                    hits[url] = SearchResultItem(
-                        url=url,
-                        title=row["title"] or "Untitled",
-                        source=row["name"],
-                        source_url=row["source_url"],
-                        snippet=text[:200] + ("..." if len(text) > 200 else ""),
-                        score=-row["rank"],
+            results = []
+            for hit in _top_hits(rows, limit):
+                title, name, source_url, doc_id, start, length, text = db.execute(
+                    """
+                    SELECT d.title, s.name, s.url, d.id, c.start_pos, c.end_pos - c.start_pos,
+                           substr(d.content, c.start_pos + 1, min(200, c.end_pos - c.start_pos))
+                    FROM chunks c JOIN documents d ON d.id=c.doc_id JOIN sources s ON s.id=d.source_id
+                    WHERE c.rowid=?
+                    """,
+                    (hit.rowid,),
+                ).fetchone()
+                # SQLite substr stops at an embedded NUL, even before the requested range.
+                if len(text) < min(200, length):
+                    content = db.execute("SELECT content FROM documents WHERE id=?", (doc_id,)).fetchone()[0]
+                    text = content[start : start + min(200, length)]
+                results.append(
+                    SearchResultItem(
+                        url=hit.url,
+                        title=title or "Untitled",
+                        source=name,
+                        source_url=source_url,
+                        snippet=text + ("..." if length > 200 else ""),
+                        score=-hit.rank,
                     )
-                    if len(hits) == limit:
-                        return list(hits.values())
-            return list(hits.values())
+                )
+            return results
 
     def _page(self, db: sqlite3.Connection, url: str) -> sqlite3.Row:
         row: sqlite3.Row | None = db.execute(

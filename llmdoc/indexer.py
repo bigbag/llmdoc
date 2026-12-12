@@ -8,6 +8,7 @@ CHUNK_SIZE = 500
 OVERLAP = 100
 PARAGRAPH = re.compile(r"\n\s*\n")
 SENTENCE = re.compile(r"[.!?](?=\s)")
+NONSPACE = re.compile(r"\S")
 
 
 def chunk_ranges(text: str) -> Iterator[tuple[int, int]]:
@@ -32,7 +33,8 @@ def chunk_ranges(text: str) -> Iterator[tuple[int, int]]:
                 cut = start + CHUNK_SIZE
                 for match in SENTENCE.finditer(text, start + OVERLAP, cut + 1):
                     cut = match.end()
-                yield start, cut
+                if NONSPACE.search(text, start, cut):
+                    yield start, cut
                 start = cut - OVERLAP
             yield start, end
             start = end

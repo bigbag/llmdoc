@@ -52,7 +52,17 @@ Example sources:
 
 ## Installation
 
-Use Python 3.10 or later with SQLite FTS5 on a POSIX system. Put the cache on a local disk, not a network share. Use a version of SQLite with the [WAL-reset fix](https://sqlite.org/wal.html#the_wal_reset_bug).
+Use Python 3.11.5 or later with SQLite FTS5 on a POSIX system. Put the cache on a local disk, not a network share.
+
+Use SQLite 3.51.3 or later. Releases 3.44.6 and 3.50.7 also include the [WAL-reset fix](https://www.sqlite.org/wal.html#the_wal_reset_bug). Check the SQLite library that the server's Python interpreter uses:
+
+```bash
+python -c "import sqlite3; print(sqlite3.sqlite_version)"
+```
+
+If your version lacks the fix, update the SQLite library or use a Python build with a fixed version. Restart all clients after the update.
+
+On first use, the server updates the existing SQLite search index for Unicode matching. It keeps the original documents and their character offsets. Stop older clients before you open the cache with the new version.
 
 **Upgrading from DuckDB:** The server builds a new index from your sources. It leaves `~/.llmdoc/index.db` alone. If you set a custom database path, choose a new file. The server does not convert the old file. FTS5 is required. The `enable_fts` option no longer applies.
 
@@ -258,13 +268,13 @@ Result:
 
 ## Search and updates
 
-The server follows nested `llms.txt` and `/_llms/*.txt` lists up to 10 levels deep. Other URLs, including ordinary `.txt` files, are documents. The server ignores link fragments and downloads each distinct link once per source. One connection pool serves the refresh. The request limit applies across all sources. The server converts HTML to Markdown.
+The server follows nested `llms.txt` and `/_llms/*.txt` lists up to 10 levels deep. Other HTTP and HTTPS URLs, including ordinary `.txt` files, are documents. The server ignores link fragments and non-web links. It downloads each distinct link once per source. A malformed link does not block other downloads. One connection pool serves the refresh. The request limit applies across all sources. The server converts HTML to Markdown.
 
 SQLite FTS5 indexes passages of up to 500 characters. Long paragraphs can have up to 100 characters of overlap. Search and excerpt queries accept plain text, not FTS expressions. They ignore common English words such as `how`, `to`, and `a`. A query with only these words has no matches. Search matches any remaining word and uses English Porter stemming. It treats `cafe` and `café` as the same word. Results include the best matching passage per URL. Higher BM25 scores indicate better matches. Source filters apply before the result limit.
 
 Clients that share a database see only their configured sources. The source name and source URL identify a source. If several sources list the same document URL, URL-only reads use the first configured match.
 
-Startup and scheduled refreshes check for missing or expired sources. `refresh_sources` requests all configured sources. Only one process fetches updates at a time. A competing refresh returns `skipped` with a reason.
+Startup and scheduled refreshes check for missing or expired sources. The server records refresh times in UTC. `refresh_sources` requests all configured sources. Only one process fetches updates at a time. A competing manual refresh returns `skipped` with a reason. A competing automatic refresh checks again after 60 seconds.
 
 Readers can search while an update runs. Each call sees a consistent version. After the update commits, the next call in each client sees the new data. A write error rolls back the update.
 

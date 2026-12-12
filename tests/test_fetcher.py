@@ -279,3 +279,118 @@ async def test_unusable_listing(document_fetcher, sample_source, http_transport,
     http_transport(lambda request: httpx.Response(200, text=text))
     (batch,) = await document_fetcher.fetch_sources([sample_source])
     assert not batch.documents and batch.errors
+
+
+@pytest.mark.asyncio
+async def test_malformed_listing_link_keeps_valid_siblings(document_fetcher, sample_source, http_transport):
+    def serve(request):
+        if request.url.path == "/llms.txt":
+            return httpx.Response(200, text="[First](one.md)\n[Bad](https://[broken/page.md)\n[Second](two.md)")
+        return httpx.Response(200, text=request.url.path)
+
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert [doc.content for doc in batch.documents] == ["/one.md", "/two.md"]
+    assert batch.errors and "broken" in batch.errors[0]
+
+
+@pytest.mark.asyncio
+async def test_listing_balanced_parentheses_and_unsupported_schemes(document_fetcher, sample_source, http_transport):
+    calls = []
+
+    def serve(request):
+        calls.append(str(request.url))
+        if request.url.path == "/llms.txt":
+            return httpx.Response(
+                200,
+                text=(
+                    "See [API](https://example.com/api(foo).md), [Relative](guide/a(b(c)).md)!\n"
+                    "[Email](mailto:a@example.com) [Phone](tel:123) [FTP](ftp://example.com/a) "
+                    "[Script](javascript:void(0))"
+                ),
+            )
+        return httpx.Response(200, text="Content")
+
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert not batch.errors
+    assert [doc.url for doc in batch.documents] == [
+        "https://example.com/api(foo).md",
+        "https://example.com/guide/a(b(c)).md",
+    ]
+    assert len(calls) == 3
+
+
+@pytest.mark.asyncio
+async def test_unbalanced_link_does_not_fetch_truncated_url(document_fetcher, sample_source, http_transport):
+    calls = []
+
+    def serve(request):
+        calls.append(request.url.path)
+        if request.url.path == "/llms.txt":
+            return httpx.Response(200, text="[Broken](api(foo.md)\n[Good](good.md)")
+        return httpx.Response(200, text="Good")
+
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert calls == ["/llms.txt", "/good.md"]
+    assert [doc.content for doc in batch.documents] == ["Good"]
+    assert batch.errors
+
+
+@pytest.mark.asyncio
+async def test_redirected_index_cycle_does_not_redownload(document_fetcher, sample_source, http_transport):
+    calls = []
+
+    def serve(request):
+        path = request.url.path
+        calls.append(path)
+        if path == "/llms.txt":
+            return httpx.Response(302, headers={"location": "/v2/llms.txt"})
+        if path == "/v2/llms.txt":
+            return httpx.Response(200, text="[Topics](_llms/topics.txt)\n[Page](page.md)")
+        if path == "/v2/_llms/topics.txt":
+            return httpx.Response(200, text="[Root](../llms.txt)\n[Page](../page.md)")
+        return httpx.Response(200, text="Content")
+
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert not batch.errors
+    assert calls.count("/v2/llms.txt") == 1
+    assert calls.count("/v2/page.md") == 1
+    assert [doc.title for doc in batch.documents] == ["Page"]
+
+
+@pytest.mark.asyncio
+async def test_direct_source_fragment_removed_but_source_preserved(document_fetcher, http_transport):
+    http_transport(lambda request: httpx.Response(200, text="Content"))
+    source = Source("doc", "https://example.com/page.md#section")
+    (batch,) = await document_fetcher.fetch_sources([source])
+    assert batch.source == source
+    assert batch.documents[0].url == "https://example.com/page.md"
+
+
+@pytest.mark.asyncio
+async def test_redirected_indexes_are_seen_before_siblings_are_expanded(
+    document_fetcher, sample_source, http_transport
+):
+    calls = []
+
+    def serve(request):
+        path = request.url.path
+        calls.append(path)
+        if path == "/llms.txt":
+            return httpx.Response(200, text="[Other](_llms/other.txt)\n[Alias](alias/llms.txt)")
+        if path == "/_llms/other.txt":
+            return httpx.Response(200, text="[Root](/v2/llms.txt)")
+        if path == "/alias/llms.txt":
+            return httpx.Response(302, headers={"location": "/v2/llms.txt"})
+        if path == "/v2/llms.txt":
+            return httpx.Response(200, text="[Doc](/page.md)")
+        return httpx.Response(200, text="Content")
+
+    http_transport(serve)
+    batches = await document_fetcher.fetch_sources([sample_source, sample_source])
+    assert all(not batch.errors for batch in batches)
+    assert all(len(batch.documents) == 1 for batch in batches)
+    assert calls.count("/v2/llms.txt") == 2

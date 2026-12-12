@@ -11,19 +11,20 @@ def test_blank_text_has_no_chunks(text):
 
 
 def test_ranges():
-    text = "  Начало.\n\n\n  Заголовок  \n\n" + "字" * 950
+    prefix = "  Начало.\n\n\n  Заголовок  \n\n"
+    text = prefix + "".join(f"{i:03}字" for i in range(237)) + "末尾"
+    offset = len(prefix)
+    first, *ranges = chunk_ranges(text)
+    assert text[slice(*first)] == "Начало.\n\n\n  Заголовок"
+    assert [(start - offset, end - offset) for start, end in ranges] == [(0, 500), (400, 900), (800, 950)]
+
+
+def test_repeated_sentence_boundaries():
+    text = " ".join(char * 348 + "." for char in "abcd")
     ranges = list(chunk_ranges(text))
-    start, end = ranges[0]
-    assert text[start:end] == "Начало.\n\n\n  Заголовок"
-    ends = [end for _, end in ranges]
-    assert ends.count(len(text)) == 1
-    assert all(0 < end - start <= 500 for start, end in ranges)
-    assert [text[start:end] for start, end in ranges[1:]] == ["字" * 500, "字" * 500, "字" * 150]
+    assert ranges == [(0, 349), (249, 699), (599, 1049), (949, 1399)]
 
 
-def test_sentence_boundary():
-    text = "a" * 375 + ". " + "b" * 210
-    first, second = chunk_ranges(text)
-    assert text[slice(*first)] == "a" * 375 + "."
-    assert text[slice(*second)].endswith("b" * 210)
-    assert 0 < first[1] - second[0] <= 100
+def test_blank_windows_inside_a_paragraph():
+    text = "A" + " " * 1000 + "B"
+    assert [text[start:end].strip() for start, end in chunk_ranges(text)] == ["A", "B"]
