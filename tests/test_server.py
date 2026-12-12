@@ -1,215 +1,186 @@
-"""Tests for llmdoc.server module."""
+"""Test refresh from simultaneous readers, writers, and MCP clients."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
+import sqlite3
+import sys
+import threading
+from contextlib import closing
+from datetime import datetime, timedelta
 
+import httpx
 import pytest
+from fastmcp import Client
 
 from llmdoc.app import LLMDocApp
-from llmdoc.config import Config
-from llmdoc.fetcher import DocumentFetcher
-from llmdoc.indexer import BM25Index
-from llmdoc.server import do_refresh, get_app, mcp
-from llmdoc.store import DocumentStore
+from llmdoc.config import Config, Source
+from llmdoc.refresh import do_refresh
+from llmdoc.server import mcp
 
 
-class TestGetApp:
-    """Tests for get_app dependency."""
-
-    def test_get_app_not_initialized(self):
-        """Test that get_app raises when mcp has no app set."""
-        # Ensure mcp doesn't have the app attribute
-        old_app = getattr(mcp, "_llmdoc_app", None)
-        if hasattr(mcp, "_llmdoc_app"):
-            delattr(mcp, "_llmdoc_app")
-
-        try:
-            with pytest.raises(RuntimeError, match="App not initialized"):
-                get_app()
-        finally:
-            if old_app is not None:
-                mcp._llmdoc_app = old_app
-
-    def test_get_app_returns_app(self, sample_config):
-        """Test that get_app returns the app when set on mcp server."""
-        app = LLMDocApp.create(sample_config)
-
-        # Set app on mcp server (as lifespan does)
-        old_app = getattr(mcp, "_llmdoc_app", None)
-        try:
-            mcp._llmdoc_app = app
-            result = get_app()
-            assert result is app
-        finally:
-            if old_app is not None:
-                mcp._llmdoc_app = old_app
-            elif hasattr(mcp, "_llmdoc_app"):
-                delattr(mcp, "_llmdoc_app")
-            app.close()
+@pytest.fixture
+def config(temp_db_path):
+    return Config(sources=[Source("docs", "https://example.org/llms.txt")], db_path=temp_db_path)
 
 
-class TestMcpServer:
-    """Tests for the MCP server configuration."""
+@pytest.mark.asyncio
+async def test_successive_refreshes(config, http_transport):
+    writer = LLMDocApp.create(config)
+    reader = LLMDocApp.create(config)
+    url = "https://example.org/doc.md"
+    content = "initial"
 
-    def test_server_name(self):
-        """Test server has correct name."""
-        assert mcp.name == "LLMDoc"
+    def serve(request):
+        return httpx.Response(200, text=content if str(request.url) == url else "[Doc](doc.md)")
 
-    def test_server_has_tools(self):
-        """Test server has expected tools."""
-        tool_names = [t.name for t in mcp._tool_manager._tools.values()]
-
-        assert "search_docs" in tool_names
-        assert "get_doc" in tool_names
-        assert "list_sources" in tool_names
-        assert "refresh_sources" in tool_names
-
-    def test_server_has_resource(self):
-        """Test server has the sources resource."""
-        resource_names = list(mcp._resource_manager._resources.keys())
-        assert "doc://sources" in resource_names
-
-
-class TestDoRefresh:
-    """Tests for do_refresh function."""
-
-    @pytest.mark.asyncio
-    async def test_do_refresh_success(self, temp_db_path, sample_sources):
-        """Test successful refresh."""
-        # Create DB first
-        init_store = DocumentStore(temp_db_path, read_only=False)
-        init_store.close()
-
-        # Create app with real components
-        config = Config(sources=sample_sources, db_path=temp_db_path)
-        store = DocumentStore(temp_db_path, read_only=True)
-        index = BM25Index()
-        fetcher = DocumentFetcher()
-
-        app = LLMDocApp(config=config, store=store, index=index, fetcher=fetcher)
-
-        # Mock the fetcher
-        mock_doc = MagicMock()
-        mock_doc.url = "https://a.example.com/doc.md"
-        mock_doc.title = "Test Doc"
-        mock_doc.content = "Content"
-
-        with patch.object(
-            app.fetcher,
-            "fetch_all_from_source",
-            new=AsyncMock(return_value=([mock_doc], [])),
-        ):
-            result = await do_refresh(app)
-
-            assert result.refreshed_count >= 0
-            assert result.indexed_documents >= 0
-
-    @pytest.mark.asyncio
-    async def test_do_refresh_with_errors(self, temp_db_path, sample_sources):
-        """Test refresh with fetch errors."""
-        # Create DB first
-        init_store = DocumentStore(temp_db_path, read_only=False)
-        init_store.close()
-
-        config = Config(sources=sample_sources, db_path=temp_db_path)
-        store = DocumentStore(temp_db_path, read_only=True)
-        index = BM25Index()
-        fetcher = DocumentFetcher()
-
-        app = LLMDocApp(config=config, store=store, index=index, fetcher=fetcher)
-
-        with patch.object(
-            app.fetcher,
-            "fetch_all_from_source",
-            new=AsyncMock(return_value=([], ["Error fetching doc"])),
-        ):
-            result = await do_refresh(app)
-
-            assert result.errors is not None
-            assert len(result.errors) > 0
-
-    @pytest.mark.asyncio
-    async def test_do_refresh_rebuilds_index(self, temp_db_path, sample_sources):
-        """Test that refresh rebuilds the index."""
-        init_store = DocumentStore(temp_db_path, read_only=False)
-        init_store.close()
-
-        config = Config(sources=sample_sources, db_path=temp_db_path)
-        store = DocumentStore(temp_db_path, read_only=True)
-        index = BM25Index()
-        fetcher = DocumentFetcher()
-
-        app = LLMDocApp(config=config, store=store, index=index, fetcher=fetcher)
-
-        # Start with empty index
-        assert app.index.document_count == 0
-
-        mock_doc = MagicMock()
-        mock_doc.url = "https://a.example.com/doc.md"
-        mock_doc.title = "Test Doc"
-        mock_doc.content = "Some test content here"
-
-        with patch.object(
-            app.fetcher,
-            "fetch_all_from_source",
-            new=AsyncMock(return_value=([mock_doc], [])),
-        ):
-            result = await do_refresh(app)
-
-            # Index should now have documents
-            assert result.indexed_documents >= 0
+    http_transport(serve)
+    await do_refresh(writer)
+    for new in ("replacement", "latest"):
+        old, content = content, new
+        with closing(sqlite3.connect(config.db_path)) as snapshot:
+            snapshot.execute("BEGIN")
+            assert snapshot.execute("SELECT content FROM documents").fetchone() == (old,)
+            result = await do_refresh(writer)
+            assert snapshot.execute("SELECT content FROM documents").fetchone() == (old,)
+        assert (result.refreshed_count, result.indexed_documents, result.indexed_chunks) == (1, 1, 1)
+        for app in (reader, writer):
+            assert app.store.search(old, 5, None) == []
+            assert app.store.get_doc(url, 0, 1000).content == new
+            assert app.store.search(new, 5, None)[0].snippet == new
+            assert app.store.get_doc_excerpt(url, new, 1, 0).excerpts[0].content == new
+            assert app.store.stats()[0].doc_count == 1
 
 
-class TestSearchDocsLogic:
-    """Tests for search functionality (testing index directly)."""
-
-    def test_search_returns_results(self, populated_index):
-        """Test that search returns relevant results."""
-        results = populated_index.search("tools functions")
-
-        assert len(results) > 0
-        assert results[0].title == "Tools Documentation"
-
-    def test_search_with_source_filter(self, populated_index):
-        """Test search with source filter."""
-        results = populated_index.search("documentation", source_filter="source_a")
-        assert all(r.source_name == "source_a" for r in results)
-
-    def test_search_empty_index(self, bm25_index):
-        """Test search on empty index."""
-        results = bm25_index.search("anything")
-        assert results == []
+@pytest.mark.asyncio
+async def test_empty_nested_list_keeps_cached_pages(config, http_transport):
+    app = LLMDocApp.create(config)
+    pages = {
+        "/llms.txt": "[Intro](intro.md)\n[Build](_llms/build.txt)",
+        "/_llms/build.txt": "[Tool](/tool.md)",
+        "/intro.md": "Intro",
+        "/tool.md": "Create a tool",
+    }
+    http_transport(lambda request: httpx.Response(200, text=pages[request.url.path]))
+    await do_refresh(app)
+    pages["/_llms/build.txt"] = "[Top](#top)"
+    pages["/intro.md"] = "Updated"
+    result = await do_refresh(app)
+    assert result.errors and "_llms/build.txt" in result.errors[0]
+    assert app.store.search("how to create a tool", 1, None)[0].snippet == "Create a tool"
+    assert app.store.search("updated", 1, None)[0].snippet == "Updated"
 
 
-class TestGetDocLogic:
-    """Tests for get_doc functionality (testing store directly)."""
+@pytest.mark.asyncio
+async def test_competing_refresh(config, http_transport):
+    writer, other = LLMDocApp.create(config), LLMDocApp.create(config)
+    started = asyncio.Event()
+    calls = 0
 
-    def test_get_document_found(self, populated_store):
-        """Test getting an existing document."""
-        doc = populated_store.get_document_by_url("https://a.example.com/tools.md")
+    async def serve(request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            started.set()
+            await asyncio.Event().wait()
+        return httpx.Response(200, text="[Doc](doc.md)")
 
-        assert doc is not None
-        assert doc.title == "Tools Documentation"
-        assert doc.source_name == "source_a"
+    http_transport(serve)
+    primary = asyncio.create_task(do_refresh(writer, force=False))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        result = await do_refresh(other)
+        assert result.skipped and calls == 1
+        process = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-c",
+            """
+import asyncio, sys
+from llmdoc.app import LLMDocApp
+from llmdoc.config import Config, Source
+from llmdoc.refresh import do_refresh
+app = LLMDocApp.create(Config(db_path=sys.argv[1], sources=[Source('test', 'invalid')]))
+assert asyncio.run(do_refresh(app)).skipped
+""",
+            config.db_path,
+        )
+        assert await asyncio.wait_for(process.wait(), 10) == 0
+    finally:
+        primary.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await primary
+    assert other.store.counts() == (0, 0)
+    assert (await do_refresh(other)).indexed_documents == 1
 
-    def test_get_document_not_found(self, populated_store):
-        """Test getting a non-existent document."""
-        doc = populated_store.get_document_by_url("https://nonexistent.com/doc.md")
-        assert doc is None
+
+@pytest.mark.asyncio
+async def test_cancel_writer(config, http_transport, monkeypatch):
+    config.sources[0].url = "https://example.org/page.md"
+    writer, reader = LLMDocApp.create(config), LLMDocApp.create(config)
+    http_transport(lambda request: httpx.Response(200, text="original"))
+    await do_refresh(writer)
+    published = writer.store.publish
+    started = asyncio.Event()
+    loop = asyncio.get_running_loop()
+    release = threading.Event()
+
+    def paused(batches):
+        loop.call_soon_threadsafe(started.set)
+        assert release.wait(5)
+        return published(batches)
+
+    monkeypatch.setattr(writer.store, "publish", paused)
+    existing_tasks = asyncio.all_tasks()
+    primary = asyncio.create_task(do_refresh(writer))
+    try:
+        await asyncio.wait_for(started.wait(), 5)
+        # Loop shutdown cancels the refresh and all tasks it started.
+        for task in asyncio.all_tasks() - existing_tasks:
+            task.cancel()
+        await asyncio.sleep(0)
+        primary.cancel()
+        await asyncio.sleep(0)
+        contender = await do_refresh(reader)
+        assert contender.skipped and not primary.done()
+        assert reader.store.search("original", 5, None)[0].snippet == "original"
+    finally:
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await primary
+    assert not (await do_refresh(reader)).skipped
 
 
-class TestListSourcesLogic:
-    """Tests for list_sources functionality (testing store directly)."""
+@pytest.mark.asyncio
+async def test_automatic_refresh(config, http_transport):
+    app = LLMDocApp.create(config)
+    responses = iter(["[Page](doc.md)", "saved", "", "[Page](doc.md)", "changed"])
+    http_transport(lambda request: httpx.Response(200, text=next(responses)))
+    await do_refresh(app, force=False)
+    assert (await do_refresh(app, force=False)).skipped
+    assert (await do_refresh(app)).errors
+    assert LLMDocApp.create(config).store.search("saved", 1, None)[0].snippet == "saved"
+    with closing(sqlite3.connect(config.db_path)) as con, con:
+        con.execute("UPDATE sources SET last_updated = ?", [(datetime.now() - timedelta(days=2)).isoformat()])
+    assert (await do_refresh(app, force=False)).refreshed_count == 1
+    assert app.store.search("changed", 1, None)[0].snippet == "changed"
 
-    def test_get_source_stats(self, populated_store):
-        """Test getting source statistics."""
-        stats = populated_store.get_source_stats()
 
-        assert len(stats) == 2
-        stats_by_name = {s["name"]: s for s in stats}
-        assert stats_by_name["source_a"]["doc_count"] == 2
-        assert stats_by_name["source_b"]["doc_count"] == 1
-
-    def test_get_source_stats_empty(self, document_store):
-        """Test getting stats from empty store."""
-        stats = document_store.get_source_stats()
-        assert stats == []
+@pytest.mark.asyncio
+async def test_mcp_tools(config, monkeypatch, http_transport):
+    config.skip_startup_refresh = True
+    monkeypatch.setattr("llmdoc.server.load_config", lambda: config)
+    http_transport(
+        lambda request: httpx.Response(200, text="[API](api.md)" if request.url.path == "/llms.txt" else "café")
+    )
+    async with Client(mcp) as client:
+        assert (await client.call_tool("list_sources", {})).structured_content["result"][0]["doc_count"] == 0
+        result = await client.call_tool("refresh_sources", {})
+        assert result.structured_content["indexed_documents"] == 1
+        hits = await client.call_tool("search_docs", {"query": "cafe", "source": "docs"})
+        url = hits.structured_content["result"][0]["url"]
+        page = await client.call_tool("get_doc", {"url": url, "offset": 3})
+        assert page.structured_content["content"] == "é" and page.structured_content["total_length"] == 4
+        excerpt = await client.call_tool("get_doc_excerpt", {"url": url, "query": "cafe"})
+        assert excerpt.structured_content["excerpts"][0]["content"] == "café"
+        assert (await client.call_tool("list_sources", {})).structured_content["result"][0]["doc_count"] == 1
+        assert "docs" in (await client.read_resource("doc://sources"))[0].text
+        assert (await client.call_tool("get_doc", {"url": "absent"}, raise_on_error=False)).is_error
+    assert not hasattr(mcp, "_llmdoc_app")

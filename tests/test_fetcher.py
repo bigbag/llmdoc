@@ -1,10 +1,11 @@
 """Tests for llmdoc.fetcher module."""
 
-from unittest.mock import AsyncMock, MagicMock, patch
+import asyncio
 
 import httpx
 import pytest
 
+from llmdoc.config import Source
 from llmdoc.fetcher import DocLink, DocumentFetcher, FetchedDocument
 
 
@@ -183,149 +184,98 @@ class TestHtmlToMarkdown:
         assert "<script>" not in md
 
 
-class TestFetchUrl:
-    """Tests for URL fetching."""
+@pytest.mark.asyncio
+async def test_fetch_sources(document_fetcher, http_transport):
+    calls = []
+    active = peak = 0
 
-    @pytest.mark.asyncio
-    async def test_fetch_document_markdown(self, document_fetcher):
-        """Test fetching a markdown document."""
-        mock_response = MagicMock()
-        mock_response.text = "# Title\n\nContent here."
-        mock_response.headers = {"content-type": "text/markdown"}
-        mock_response.raise_for_status = MagicMock()
+    async def serve(request):
+        nonlocal active, peak
+        path = request.url.path
+        calls.append(path)
+        active += 1
+        peak = max(peak, active)
+        await asyncio.sleep(0)
+        active -= 1
+        if path == "/llms.txt":
+            return httpx.Response(200, text="[First](a.md)\n[Duplicate](./a.md)\n[Bad](bad.md)\n[Page](page.html)")
+        if path == "/bad.md":
+            return httpx.Response(503)
+        if path == "/page.html":
+            return httpx.Response(200, html="<h1>Heading</h1><p>Paragraph</p>")
+        return httpx.Response(200, text="Plain" if path == "/a.md" else "# Direct")
 
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            MockClient.return_value = mock_client
+    http_transport(serve)
+    sources = [Source(path, f"https://example.com/{path}") for path in ("llms.txt", "one.md", "two.md")]
+    batches = await document_fetcher.fetch_sources(sources)
 
-            doc = await document_fetcher.fetch_document("https://example.com/doc.md")
-
-            assert doc.url == "https://example.com/doc.md"
-            assert doc.title == "Title"
-            assert "Content here" in doc.content
-
-    @pytest.mark.asyncio
-    async def test_fetch_document_html_converted(self, document_fetcher):
-        """Test that HTML is converted to markdown."""
-        mock_response = MagicMock()
-        mock_response.text = "<h1>Title</h1><p>Content</p>"
-        mock_response.headers = {"content-type": "text/html"}
-        mock_response.raise_for_status = MagicMock()
-
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            MockClient.return_value = mock_client
-
-            doc = await document_fetcher.fetch_document("https://example.com/page.html")
-
-            assert "Title" in doc.content
-            assert "<h1>" not in doc.content
+    assert calls.count("/a.md") == 1
+    assert peak == 2
+    assert [doc.title for doc in batches[0].documents] == ["First", "Heading"]
+    assert "<h1>" not in batches[0].documents[1].content
+    assert len(batches[0].errors) == 1 and "bad.md" in batches[0].errors[0]
+    assert batches[1].documents[0].title == "Direct"
 
 
-class TestFetchAllFromSource:
-    """Tests for fetching all documents from a source."""
+@pytest.mark.asyncio
+async def test_nested_indexes(document_fetcher, sample_source, http_transport):
+    pages = {
+        "/llms.txt": "[Build](_llms/build.txt)\n[Python](_llms/build/python.txt)\n[Intro](intro.md)",
+        "/_llms/build.txt": "[Python](build/python.txt)\n[Intro](/intro.md#setup)\n[More](/more/llms.txt)",
+        "/_llms/build/python.txt": "[Root](/llms.txt#top)\n[API](api.md)",
+        "/more/llms.txt": "[Build](/_llms/build.txt)\n[Notes](notes.txt)",
+        "/intro.md": "Intro",
+        "/_llms/build/api.md": "Reference",
+        "/more/notes.txt": "See [unrelated](elsewhere.md)",
+    }
+    calls = []
 
-    @pytest.mark.asyncio
-    async def test_fetch_all_from_llms_txt(self, document_fetcher):
-        """Test fetching all documents from an llms.txt source."""
-        llms_txt_content = """# Project
-- [Doc One](doc1.md)
-- [Doc Two](doc2.md)
-"""
-        doc1_content = "# Doc One\n\nContent one."
-        doc2_content = "# Doc Two\n\nContent two."
+    def serve(request):
+        calls.append(request.url.path)
+        return httpx.Response(200, text=pages[request.url.path])
 
-        async def mock_get(url):
-            mock_response = MagicMock()
-            mock_response.raise_for_status = MagicMock()
-            mock_response.headers = {"content-type": "text/plain"}
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert not batch.errors
+    assert sorted(calls) == sorted(pages)
+    assert {doc.content for doc in batch.documents} == {"Intro", "Reference", "See [unrelated](elsewhere.md)"}
 
-            if url == "https://example.com/llms.txt":
-                mock_response.text = llms_txt_content
-            elif url == "https://example.com/doc1.md":
-                mock_response.text = doc1_content
-            elif url == "https://example.com/doc2.md":
-                mock_response.text = doc2_content
-            else:
-                raise httpx.HTTPError(f"Not found: {url}")
 
-            return mock_response
+@pytest.mark.asyncio
+async def test_nested_redirect_and_partial_failure(document_fetcher, http_transport):
+    source = Source("docs", "https://example.com/_llms/build.txt")
 
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            mock_client.get = mock_get
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            MockClient.return_value = mock_client
+    def serve(request):
+        if request.url.path == "/_llms/build.txt":
+            return httpx.Response(302, headers={"location": "/v2/llms.txt"})
+        if request.url.path == "/v2/llms.txt":
+            return httpx.Response(200, text="[Page](page.md)\n[Missing](missing/llms.txt)\n[Empty](empty/llms.txt)")
+        if request.url.path == "/v2/page.md":
+            return httpx.Response(200, text="Updated")
+        if request.url.path == "/v2/empty/llms.txt":
+            return httpx.Response(200, text="No links")
+        return httpx.Response(503)
 
-            docs, errors = await document_fetcher.fetch_all_from_source("https://example.com/llms.txt")
+    http_transport(serve)
+    (batch,) = await document_fetcher.fetch_sources([source])
+    assert [doc.url for doc in batch.documents] == ["https://example.com/v2/page.md"]
+    assert len(batch.errors) == 2
+    assert any("missing/llms.txt" in error for error in batch.errors)
+    assert any("empty/llms.txt" in error for error in batch.errors)
 
-            assert len(docs) == 2
-            assert len(errors) == 0
-            assert docs[0].title == "Doc One"
-            assert docs[1].title == "Doc Two"
 
-    @pytest.mark.asyncio
-    async def test_fetch_all_direct_document(self, document_fetcher):
-        """Test fetching a direct document (not llms.txt)."""
-        doc_content = "# Direct Doc\n\nContent."
+@pytest.mark.asyncio
+async def test_invalid_source_does_not_abort_others(document_fetcher, http_transport):
+    http_transport(lambda request: httpx.Response(200, text="Available"))
+    sources = [Source("bad", "https://[broken/llms.txt#top"), Source("good", "https://example.com/intro.md")]
+    bad, good = await document_fetcher.fetch_sources(sources)
+    assert bad.errors and not bad.documents
+    assert good.documents[0].content == "Available"
 
-        mock_response = MagicMock()
-        mock_response.text = doc_content
-        mock_response.headers = {"content-type": "text/markdown"}
-        mock_response.raise_for_status = MagicMock()
 
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            mock_client.get = AsyncMock(return_value=mock_response)
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            MockClient.return_value = mock_client
-
-            docs, errors = await document_fetcher.fetch_all_from_source("https://example.com/doc.md")
-
-            assert len(docs) == 1
-            assert docs[0].title == "Direct Doc"
-            assert len(errors) == 0
-
-    @pytest.mark.asyncio
-    async def test_fetch_all_partial_failure(self, document_fetcher):
-        """Test that partial failures are reported."""
-        llms_txt_content = """# Project
-- [Good Doc](good.md)
-- [Bad Doc](bad.md)
-"""
-
-        async def mock_get(url):
-            mock_response = MagicMock()
-            mock_response.raise_for_status = MagicMock()
-            mock_response.headers = {"content-type": "text/plain"}
-
-            if url == "https://example.com/llms.txt":
-                mock_response.text = llms_txt_content
-            elif url == "https://example.com/good.md":
-                mock_response.text = "# Good\n\nContent."
-            elif url == "https://example.com/bad.md":
-                raise httpx.HTTPError("Server error")
-
-            return mock_response
-
-        with patch("httpx.AsyncClient") as MockClient:
-            mock_client = AsyncMock()
-            mock_client.get = mock_get
-            mock_client.__aenter__ = AsyncMock(return_value=mock_client)
-            mock_client.__aexit__ = AsyncMock(return_value=None)
-            MockClient.return_value = mock_client
-
-            docs, errors = await document_fetcher.fetch_all_from_source("https://example.com/llms.txt")
-
-            assert len(docs) == 1
-            assert docs[0].title == "Good"
-            assert len(errors) == 1
-            assert "bad.md" in errors[0]
+@pytest.mark.asyncio
+@pytest.mark.parametrize("text", ["", "# Service unavailable", "[Invalid](javascript:void)"])
+async def test_unusable_listing(document_fetcher, sample_source, http_transport, text):
+    http_transport(lambda request: httpx.Response(200, text=text))
+    (batch,) = await document_fetcher.fetch_sources([sample_source])
+    assert not batch.documents and batch.errors

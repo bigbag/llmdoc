@@ -75,3 +75,5 @@ env/*
 
 .claude/
 CLAUDE.md
+AGENTS.md
+.local-docs

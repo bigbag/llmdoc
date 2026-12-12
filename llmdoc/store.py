@@ -1,513 +1,399 @@
-"""DuckDB storage layer for documents."""
+"""Store pages and their search index in one SQLite database."""
 
-import contextlib
 import hashlib
-import logging
-from dataclasses import dataclass
+import re
+import sqlite3
+import unicodedata
+from collections.abc import Iterator
+from contextlib import closing, contextmanager, suppress
 from datetime import datetime
+from itertools import groupby
+from operator import itemgetter
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import duckdb
-import pyarrow as pa
-from duckdb import DuckDBPyConnection
+from .config import Config
+from .fetcher import SourceBatch
+from .indexer import chunk_ranges
+from .models import (
+    DocumentExcerptResult,
+    DocumentResult,
+    ExcerptItem,
+    RefreshResult,
+    SearchResultItem,
+    SourceInfo,
+    SourceRefreshStats,
+)
 
-logger = logging.getLogger(__name__)
+APP_ID = 0x4C4C4D44
+VERSION = 1
+
+STOPWORDS = frozenset(
+    [
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "doing",
+        "done",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "having",
+        "he",
+        "her",
+        "here",
+        "hers",
+        "herself",
+        "him",
+        "himself",
+        "his",
+        "how",
+        "i",
+        "if",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "itself",
+        "just",
+        "me",
+        "might",
+        "more",
+        "most",
+        "must",
+        "my",
+        "myself",
+        "no",
+        "nor",
+        "not",
+        "now",
+        "of",
+        "on",
+        "only",
+        "or",
+        "other",
+        "our",
+        "ours",
+        "ourselves",
+        "out",
+        "own",
+        "same",
+        "she",
+        "should",
+        "so",
+        "some",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "theirs",
+        "them",
+        "themselves",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "those",
+        "through",
+        "to",
+        "too",
+        "under",
+        "until",
+        "up",
+        "very",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "while",
+        "who",
+        "whom",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+        "yours",
+        "yourself",
+        "yourselves",
+    ]
+)
 
 
-@dataclass
-class Chunk:
-    """A stored chunk of a document."""
+def _initialize(path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as directory:
+        candidate = Path(directory) / "index.sqlite3"
+        with closing(sqlite3.connect(candidate)) as db:
+            db.executescript(f"""
+                PRAGMA journal_mode=WAL;
+                PRAGMA application_id={APP_ID};
+                PRAGMA user_version={VERSION};
+                CREATE TABLE sources (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL, url TEXT NOT NULL,
+                    last_updated TEXT, UNIQUE(name, url)
+                );
+                CREATE TABLE documents (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, source_id INTEGER NOT NULL REFERENCES sources,
+                    url TEXT NOT NULL, title TEXT, content TEXT NOT NULL, content_hash BLOB NOT NULL,
+                    UNIQUE(source_id, url)
+                );
+                CREATE VIRTUAL TABLE chunks USING fts5(
+                    content, doc_id UNINDEXED, start_pos UNINDEXED, end_pos UNINDEXED,
+                    tokenize='porter unicode61'
+                );
+            """)
+        # Only the first initializer publishes. Never replace an open database.
+        with suppress(FileExistsError):
+            path.hardlink_to(candidate)
 
-    id: int
-    doc_id: int
-    content: str
-    start_pos: int
-    end_pos: int
 
-
-@dataclass
-class Document:
-    """A stored document."""
-
-    id: int | None
-    source_name: str
-    source_url: str
-    doc_url: str
-    title: str | None
-    content: str
-    content_hash: str
-    updated_at: datetime
+def _match(query: str) -> str:
+    query = unicodedata.normalize("NFC", query)
+    words = re.findall(r"[^\W_]+", query)
+    return " OR ".join(f'"{word}"' for word in words if word.lower() not in STOPWORDS)
 
 
 class DocumentStore:
-    """DuckDB-based document storage."""
-
-    def __init__(self, db_path: str, read_only: bool = False) -> None:
-        """Initialize the document store.
-
-        Args:
-            db_path: Path to the DuckDB database file.
-            read_only: If True, open in read-only mode (allows multiple instances).
+    def __init__(self, config: Config) -> None:
+        self.path = Path(config.db_path).resolve()
+        self._params = tuple(value for s in config.sources for value in (s.name, s.url))
+        rows = ",".join(f"(?, ?, {i})" for i in range(len(config.sources)))
+        configured = f"VALUES {rows}" if rows else "SELECT NULL, NULL, NULL WHERE 0"
+        self._scope = f"""
+            WITH configured(name, url, priority) AS ({configured}),
+            active AS (
+                SELECT c.*, s.id, s.last_updated FROM configured c
+                LEFT JOIN sources s ON s.name=c.name AND s.url=c.url
+            )
         """
-        self.db_path = db_path
-        self.read_only = read_only
-        self._ensure_db_dir()
-        self.conn: DuckDBPyConnection | None = None
-        self._connect()
-
-        if not read_only:
-            self._init_schema()
-
-    def _connect(self) -> None:
-        """Establish connection to the database."""
-        self.conn = duckdb.connect(self.db_path, read_only=self.read_only)
-
-    def _ensure_connected(self) -> DuckDBPyConnection:
-        """Ensure connection is open and valid."""
+        message = f"Not a compatible LLMDoc cache: {self.path}. Select a new path with LLMDOC_DB_PATH."
         try:
-            if self.conn:
-                self.conn.execute("SELECT 1")
-                return self.conn
-        except (
-            duckdb.ConnectionException,
-            duckdb.IOException,
-            duckdb.OperationalError,
-            duckdb.InvalidInputException,
-            AttributeError,
-        ):
-            pass
+            if not self.path.exists():
+                _initialize(self.path)
+            with closing(sqlite3.connect(self.path)) as db:
+                if (
+                    db.execute("PRAGMA application_id").fetchone()[0] != APP_ID
+                    or db.execute("PRAGMA user_version").fetchone()[0] != VERSION
+                ):
+                    raise ValueError(message)
+                db.execute("SELECT rowid FROM chunks LIMIT 0")
+        except sqlite3.OperationalError as exc:
+            if "no such module: fts5" in str(exc):
+                raise RuntimeError("LLMDoc needs SQLite with FTS5 enabled") from exc
+            raise
+        except sqlite3.DatabaseError as exc:
+            raise ValueError(message) from exc
 
-        # Reconnect on any failure
-        self._connect()
-        if self.conn is None:
-            raise RuntimeError("Failed to connect to database")
-        return self.conn
+    @contextmanager
+    def _transaction(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
+        with closing(sqlite3.connect(self.path)) as db, db:
+            db.row_factory = sqlite3.Row
+            db.execute("BEGIN IMMEDIATE" if write else "BEGIN")
+            yield db
 
-    def _ensure_db_dir(self) -> None:
-        """Ensure the database directory exists."""
-        db_dir = Path(self.db_path).parent
-        db_dir.mkdir(parents=True, exist_ok=True)
-
-    def _init_schema(self) -> None:
-        """Initialize the database schema."""
-        conn = self._ensure_connected()
-        conn.execute("CREATE SEQUENCE IF NOT EXISTS documents_id_seq")
-
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS documents (
-                id INTEGER PRIMARY KEY DEFAULT nextval('documents_id_seq'),
-                source_name TEXT,
-                source_url TEXT,
-                doc_url TEXT UNIQUE,
-                title TEXT,
-                content TEXT,
-                content_hash TEXT,
-                updated_at TIMESTAMP
-            )
-            """
+    def _stats(self, db: sqlite3.Connection) -> list[SourceInfo]:
+        rows = db.execute(
+            self._scope
+            + """
+            SELECT a.name, a.url, a.last_updated, count(d.id) AS doc_count
+            FROM active a LEFT JOIN documents d ON d.source_id=a.id
+            GROUP BY a.priority ORDER BY a.priority
+        """,
+            self._params,
         )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_doc_url ON documents(doc_url)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_source_name ON documents(source_name)")
+        return [SourceInfo(**row) for row in rows]
 
-        conn.execute("CREATE SEQUENCE IF NOT EXISTS chunks_id_seq")
-        conn.execute(
-            """
-            CREATE TABLE IF NOT EXISTS chunks (
-                id INTEGER PRIMARY KEY DEFAULT nextval('chunks_id_seq'),
-                doc_id INTEGER NOT NULL,
-                content TEXT NOT NULL,
-                start_pos INTEGER NOT NULL,
-                end_pos INTEGER NOT NULL
-            )
-            """
-        )
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_chunks_doc_id ON chunks(doc_id)")
+    def stats(self) -> list[SourceInfo]:
+        with self._transaction() as db:
+            return self._stats(db)
 
-        table_info = conn.execute("PRAGMA table_info(documents)").fetchall()
-        column_names = [info[1] for info in table_info]
+    def _counts(self, db: sqlite3.Connection) -> tuple[int, int]:
+        row = db.execute(
+            self._scope
+            + """
+            , pages AS (SELECT d.id FROM documents d JOIN active a ON a.id=d.source_id)
+            SELECT (SELECT count(*) FROM pages), count(*) FROM chunks WHERE doc_id IN (SELECT id FROM pages)
+        """,
+            self._params,
+        ).fetchone()
+        return row[0], row[1]
 
-        if "source_name" not in column_names:
-            conn.execute("ALTER TABLE documents ADD COLUMN source_name TEXT DEFAULT ''")
-            conn.execute(
-                """
-                UPDATE documents
-                SET source_name = CASE
-                    WHEN source_url LIKE 'http%' THEN
-                        regexp_replace(source_url, '^https?://([^/]+).*$', '\\1')
-                    ELSE 'unknown'
-                END
-                WHERE source_name = ''
-                """
-            )
-
-        if "fetched_at" in column_names:
-            conn.execute("ALTER TABLE documents DROP COLUMN fetched_at")
-
-        conn.commit()
+    def counts(self) -> tuple[int, int]:
+        with self._transaction() as db:
+            return self._counts(db)
 
     @staticmethod
-    def _compute_hash(content: str) -> str:
-        """Compute a hash of the content for change detection."""
-        return hashlib.sha256(content.encode("utf-8")).hexdigest()
+    def _update_source(db: sqlite3.Connection, batch: SourceBatch) -> bool:
+        source = batch.source
+        key = (source.name, source.url)
+        db.execute("INSERT OR IGNORE INTO sources(name, url) VALUES (?, ?)", key)
+        source_id = db.execute("SELECT id FROM sources WHERE name=? AND url=?", key).fetchone()[0]
+        existing = {
+            row["url"]: row
+            for row in db.execute("SELECT id, url, title, content_hash FROM documents WHERE source_id=?", (source_id,))
+        }
+        obsolete = False
+        for page in batch.documents:
+            digest = hashlib.sha256(page.content.encode()).digest()
+            old = existing.pop(page.url, None)
+            if old and old["content_hash"] == digest:
+                if old["title"] != page.title:
+                    db.execute("UPDATE documents SET title=? WHERE id=?", (page.title, old["id"]))
+                continue
 
-    @staticmethod
-    def _row_to_document(row: tuple) -> Document:
-        """Convert a database row to a Document.
-
-        Args:
-            row: Database row tuple (id, source_name, source_url, doc_url,
-                 title, content, content_hash, updated_at).
-
-        Returns:
-            Document instance.
-        """
-        return Document(
-            id=row[0],
-            source_name=row[1],
-            source_url=row[2],
-            doc_url=row[3],
-            title=row[4],
-            content=row[5],
-            content_hash=row[6],
-            updated_at=row[7],
-        )
-
-    def upsert_document(
-        self,
-        source_name: str,
-        source_url: str,
-        doc_url: str,
-        title: str | None,
-        content: str,
-    ) -> Document:
-        """Insert or update a document.
-
-        Args:
-            source_name: The name of the source (e.g., 'fast_mcp').
-            source_url: The URL of the source (llms.txt or config).
-            doc_url: The URL of the actual document.
-            title: The document title.
-            content: The document content.
-
-        Returns:
-            The upserted document.
-        """
-        content_hash = self._compute_hash(content)
-        now = datetime.now()
-
-        conn = self._ensure_connected()
-        existing = conn.execute(
-            "SELECT id, content_hash FROM documents WHERE doc_url = ?",
-            [doc_url],
-        ).fetchone()
-
-        if existing:
-            doc_id, old_hash = existing
-            if old_hash != content_hash:
-                conn.execute(
-                    """
-                    UPDATE documents
-                    SET source_name = ?, source_url = ?, title = ?, content = ?,
-                        content_hash = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    [
-                        source_name,
-                        source_url,
-                        title,
-                        content,
-                        content_hash,
-                        now,
-                        doc_id,
-                    ],
-                )
-            else:
-                conn.execute(
-                    "UPDATE documents SET updated_at = ? WHERE id = ?",
-                    [now, doc_id],
-                )
-            conn.commit()
-            return Document(
-                id=doc_id,
-                source_name=source_name,
-                source_url=source_url,
-                doc_url=doc_url,
-                title=title,
-                content=content,
-                content_hash=content_hash,
-                updated_at=now,
+            # A replacement gets a new ID so one delete can remove all obsolete chunks.
+            obsolete |= old is not None
+            doc_id = db.execute(
+                "INSERT OR REPLACE INTO documents(source_id, url, title, content, content_hash) VALUES (?,?,?,?,?)",
+                (source_id, page.url, page.title, page.content, digest),
+            ).lastrowid
+            db.executemany(
+                "INSERT INTO chunks(content, doc_id, start_pos, end_pos) VALUES (?,?,?,?)",
+                ((page.content[start:end], doc_id, start, end) for start, end in chunk_ranges(page.content)),
             )
-        else:
-            conn.execute(
-                """
-                INSERT INTO documents (source_name, source_url, doc_url, title, content,
-                                       content_hash, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                [source_name, source_url, doc_url, title, content, content_hash, now],
-            )
-            conn.commit()
-            result = conn.execute("SELECT id FROM documents WHERE doc_url = ?", [doc_url]).fetchone()
-            doc_id = result[0] if result else None
+        if not batch.errors:
+            if existing:
+                db.executemany("DELETE FROM documents WHERE id=?", ((row["id"],) for row in existing.values()))
+                obsolete = True
+            db.execute("UPDATE sources SET last_updated=? WHERE id=?", (datetime.now().isoformat(), source_id))
+        return obsolete
 
-            return Document(
-                id=doc_id,
-                source_name=source_name,
-                source_url=source_url,
-                doc_url=doc_url,
-                title=title,
-                content=content,
-                content_hash=content_hash,
-                updated_at=now,
+    def publish(self, batches: list[SourceBatch]) -> RefreshResult:
+        with self._transaction(write=True) as db:
+            obsolete = False
+            for batch in batches:
+                if batch.documents:
+                    obsolete |= self._update_source(db, batch)
+            if obsolete:
+                db.execute("DELETE FROM chunks WHERE doc_id NOT IN (SELECT id FROM documents)")
+            stats = {(s.name, s.url): s.doc_count for s in self._stats(db)}
+            documents, chunks = self._counts(db)
+            return RefreshResult(
+                refreshed_count=sum(len(b.documents) for b in batches),
+                indexed_documents=documents,
+                indexed_chunks=chunks,
+                sources=[
+                    SourceRefreshStats(
+                        name=b.source.name,
+                        url=b.source.url,
+                        doc_count=stats[b.source.name, b.source.url],
+                        errors=len(b.errors),
+                    )
+                    for b in batches
+                ],
+                errors=[error for b in batches for error in b.errors] or None,
             )
 
-    def get_all_documents(self) -> list[Document]:
-        """Get all documents from the store."""
-        conn = self._ensure_connected()
-        rows = conn.execute(
-            """
-            SELECT id, source_name, source_url, doc_url, title, content,
-                   content_hash, updated_at
-            FROM documents
-            """
-        ).fetchall()
-
-        return [self._row_to_document(row) for row in rows]
-
-    def get_document_by_url(self, doc_url: str) -> Document | None:
-        """Get a document by its URL.
-
-        Args:
-            doc_url: The URL of the document.
-
-        Returns:
-            The document if found, None otherwise.
-        """
-        conn = self._ensure_connected()
-        row = conn.execute(
-            """
-            SELECT id, source_name, source_url, doc_url, title, content,
-                   content_hash, updated_at
-            FROM documents
-            WHERE doc_url = ?
-            """,
-            [doc_url],
-        ).fetchone()
-
-        if not row:
-            return None
-
-        return self._row_to_document(row)
-
-    def delete_stale_documents(self, source_name: str, valid_urls: set[str]) -> int:
-        """Delete documents from a source that are no longer valid.
-
-        Args:
-            source_name: The source name.
-            valid_urls: Set of URLs that are still valid.
-
-        Returns:
-            Number of deleted documents.
-        """
-        conn = self._ensure_connected()
-        if not valid_urls:
-            count_result = conn.execute(
-                "SELECT COUNT(*) FROM documents WHERE source_name = ?", [source_name]
-            ).fetchone()
-            count = count_result[0] if count_result else 0
-            if count > 0:
-                conn.execute("DELETE FROM documents WHERE source_name = ?", [source_name])
-                conn.commit()
-            return count
-
-        current_urls = conn.execute("SELECT doc_url FROM documents WHERE source_name = ?", [source_name]).fetchall()
-
-        stale_urls = [url[0] for url in current_urls if url[0] not in valid_urls]
-
-        if stale_urls:
-            placeholders = ",".join(["?" for _ in stale_urls])
-            conn.execute(f"DELETE FROM documents WHERE doc_url IN ({placeholders})", stale_urls)
-            conn.commit()
-            return len(stale_urls)
-
-        return 0
-
-    def get_source_stats(self) -> list[dict]:
-        """Get statistics for each source."""
-        conn = self._ensure_connected()
-        rows = conn.execute(
-            """
-            SELECT source_name, source_url, COUNT(*) as doc_count, MAX(updated_at) as last_updated
-            FROM documents
-            GROUP BY source_name, source_url
-            """
-        ).fetchall()
-
-        return [
-            {
-                "name": row[0],
-                "url": row[1],
-                "doc_count": row[2],
-                "last_updated": row[3],
-            }
-            for row in rows
-        ]
-
-    def store_chunks(self, doc_id: int, chunks: list[tuple[str, int, int]]) -> None:
-        """Store chunks for a document.
-
-        Args:
-            doc_id: The document ID.
-            chunks: List of (content, start_pos, end_pos) tuples.
-        """
-        conn = self._ensure_connected()
-        conn.execute("DELETE FROM chunks WHERE doc_id = ?", [doc_id])
-
-        if not chunks:
-            conn.commit()
-            return
-
-        conn.executemany(
-            "INSERT INTO chunks (doc_id, content, start_pos, end_pos) VALUES (?, ?, ?, ?)",
-            [(doc_id, content, start_pos, end_pos) for content, start_pos, end_pos in chunks],
-        )
-        conn.commit()
-
-    def bulk_store_all_chunks(self, chunks: list[tuple[int, str, int, int]]) -> None:
-        """Bulk store all chunks, replacing existing data.
-
-        Args:
-            chunks: List of (doc_id, content, start_pos, end_pos) tuples.
-        """
-        conn = self._ensure_connected()
-        conn.execute("DELETE FROM chunks")
-
-        if not chunks:
-            conn.commit()
-            return
-
-        arrow_table = pa.table(  # noqa: F841
-            {
-                "doc_id": pa.array([c[0] for c in chunks], type=pa.int32()),
-                "content": pa.array([c[1] for c in chunks], type=pa.string()),
-                "start_pos": pa.array([c[2] for c in chunks], type=pa.int32()),
-                "end_pos": pa.array([c[3] for c in chunks], type=pa.int32()),
-            }
-        )
-        conn.execute("INSERT INTO chunks (doc_id, content, start_pos, end_pos) SELECT * FROM arrow_table")
-        conn.commit()
-
-    def clear_all_chunks(self) -> None:
-        """Remove all chunks from the store."""
-        conn = self._ensure_connected()
-        conn.execute("DELETE FROM chunks")
-        conn.commit()
-
-    def get_all_chunks(self) -> list[tuple[Chunk, Document]]:
-        """Get all chunks with their parent documents."""
-        conn = self._ensure_connected()
-        rows = conn.execute(
-            """
-            SELECT c.id, c.doc_id, c.content, c.start_pos, c.end_pos,
-                   d.id, d.source_name, d.source_url, d.doc_url, d.title,
-                   d.content, d.content_hash, d.updated_at
-            FROM chunks c
-            JOIN documents d ON c.doc_id = d.id
-            """
-        ).fetchall()
-        return [
-            (
-                Chunk(id=row[0], doc_id=row[1], content=row[2], start_pos=row[3], end_pos=row[4]),
-                Document(
-                    id=row[5],
-                    source_name=row[6],
-                    source_url=row[7],
-                    doc_url=row[8],
-                    title=row[9],
-                    content=row[10],
-                    content_hash=row[11],
-                    updated_at=row[12],
-                ),
-            )
-            for row in rows
-        ]
-
-    def has_fts_index(self) -> bool:
-        """Check if FTS index exists on chunks table.
-
-        Returns:
-            True if FTS index exists, False otherwise.
-        """
-        conn = self._ensure_connected()
-        try:
-            conn.execute("LOAD fts")
-            # Try to query the FTS index - if it doesn't exist, this will fail
-            conn.execute("SELECT * FROM fts_main_chunks.docs LIMIT 0")
-            return True
-        except (duckdb.CatalogException, duckdb.IOException):
-            return False
-
-    def create_fts_index(self) -> None:
-        """Create FTS index on chunks table with Porter stemming."""
-        conn = self._ensure_connected()
-        conn.execute("INSTALL fts")
-        conn.execute("LOAD fts")
-
-        with contextlib.suppress(duckdb.CatalogException):
-            conn.execute("PRAGMA drop_fts_index('chunks')")
-
-        conn.execute(
-            """
-            PRAGMA create_fts_index(
-                'chunks', 'id', 'content',
-                stemmer='porter',
-                stopwords='english',
-                strip_accents=1,
-                lower=1,
-                overwrite=1
-            )
-            """
-        )
-        logger.info("FTS index created on chunks table")
-
-    def get_fts_candidates(self, query: str, limit: int = 100) -> list[int]:
-        """Get chunk IDs matching query via FTS with stemming.
-
-        Args:
-            query: The search query.
-            limit: Maximum number of candidates to return.
-
-        Returns:
-            List of chunk IDs sorted by FTS score descending.
-        """
-        conn = self._ensure_connected()
-        try:
-            conn.execute("LOAD fts")
-            rows = conn.execute(
-                """
-                SELECT id, fts_main_chunks.match_bm25(id, ?) AS score
-                FROM chunks
-                WHERE score IS NOT NULL
-                ORDER BY score DESC
-                LIMIT ?
-                """,
-                [query, limit],
-            ).fetchall()
-            return [row[0] for row in rows]
-        except (duckdb.CatalogException, duckdb.IOException):
+    def search(self, query: str, limit: int, source: str | None) -> list[SearchResultItem]:
+        match = _match(query)
+        if not match:
             return []
+        with self._transaction() as db:
+            rows = db.execute(
+                self._scope
+                + """
+                SELECT d.url, d.title, a.name, a.url AS source_url, a.priority, chunks.rowid, chunks.content, chunks.rank
+                FROM chunks JOIN documents d ON d.id=chunks.doc_id JOIN active a ON a.id=d.source_id
+                WHERE chunks MATCH ? AND (? IS NULL OR a.name=?)
+                ORDER BY chunks.rank
+            """,
+                (*self._params, match, source, source),
+            )
+            hits: dict[str, SearchResultItem] = {}
+            # FTS5 can sort by rank alone. Resolve ties only for the ranks we read.
+            for _, tied in groupby(rows, itemgetter("rank")):
+                for row in sorted(tied, key=itemgetter("priority", "url", "rowid")):
+                    url = row["url"]
+                    if url in hits:
+                        continue
+                    text = row["content"]
+                    hits[url] = SearchResultItem(
+                        url=url,
+                        title=row["title"] or "Untitled",
+                        source=row["name"],
+                        source_url=row["source_url"],
+                        snippet=text[:200] + ("..." if len(text) > 200 else ""),
+                        score=-row["rank"],
+                    )
+                    if len(hits) == limit:
+                        return list(hits.values())
+            return list(hits.values())
 
-    def close(self) -> None:
-        """Close the database connection."""
-        if self.conn:
-            self.conn.close()
-            self.conn = None
+    def _page(self, db: sqlite3.Connection, url: str) -> sqlite3.Row:
+        row: sqlite3.Row | None = db.execute(
+            self._scope
+            + """
+            SELECT d.id, d.content, d.title, a.name, a.url AS source_url
+            FROM documents d JOIN active a ON a.id=d.source_id
+            WHERE d.url=? ORDER BY a.priority LIMIT 1
+        """,
+            (*self._params, url),
+        ).fetchone()
+        if row is None:
+            raise LookupError(f"Document not found: {url}")
+        return row
 
-    def __enter__(self) -> "DocumentStore":
-        """Context manager entry."""
-        return self
+    def get_doc(self, url: str, offset: int, limit: int) -> DocumentResult:
+        with self._transaction() as db:
+            row = self._page(db, url)
+        text = row["content"]
+        page = text[offset : offset + limit]
+        return DocumentResult(
+            url=url,
+            title=row["title"] or "Untitled",
+            source=row["name"],
+            source_url=row["source_url"],
+            content=page,
+            offset=offset,
+            length=len(page),
+            total_length=len(text),
+            has_more=offset + len(page) < len(text),
+        )
 
-    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
-        """Context manager exit."""
-        self.close()
+    def get_doc_excerpt(self, url: str, query: str, max_chunks: int, context_chars: int) -> DocumentExcerptResult:
+        with self._transaction() as db:
+            row = self._page(db, url)
+            text = row["content"]
+            match = _match(query)
+            excerpts = []
+            if match:
+                for left, right, rank in db.execute(
+                    "SELECT start_pos, end_pos, rank FROM chunks WHERE chunks MATCH ? AND doc_id=? ORDER BY rank, rowid LIMIT ?",
+                    (match, row["id"], max_chunks),
+                ):
+                    start = max(0, left - context_chars)
+                    end = min(len(text), right + context_chars)
+                    excerpts.append(ExcerptItem(content=text[start:end], start_pos=start, end_pos=end, score=-rank))
+            if not excerpts:
+                raise LookupError(f"No relevant excerpts found for query: {query}")
+            return DocumentExcerptResult(
+                url=url,
+                title=row["title"] or "Untitled",
+                source=row["name"],
+                source_url=row["source_url"],
+                total_length=len(text),
+                excerpts=excerpts,
+            )

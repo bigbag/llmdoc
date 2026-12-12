@@ -2,8 +2,8 @@
 
 import asyncio
 import logging
+from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager, suppress
-from datetime import datetime, timedelta
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
@@ -17,12 +17,11 @@ from .config import load_config
 from .models import (
     DocumentExcerptResult,
     DocumentResult,
-    ExcerptItem,
     RefreshResult,
     SearchResultItem,
     SourceInfo,
 )
-from .refresh import do_refresh, periodic_refresh, refresh_lock
+from .refresh import do_refresh, periodic_refresh
 
 # Configure logging
 logging.basicConfig(
@@ -40,108 +39,21 @@ def get_app() -> LLMDocApp:
     return app
 
 
-async def _startup_refresh(app: LLMDocApp) -> None:
-    """Background task for initial startup refresh."""
-    try:
-        result = await do_refresh(app)
-        if result.skipped:
-            logger.info(f"Startup refresh skipped: {result.reason}")
-        else:
-            logger.info(f"Startup refresh completed: {result.refreshed_count} docs")
-    except Exception as e:
-        logger.error(f"Startup refresh failed: {e}")
-
-
 @asynccontextmanager
-async def lifespan(server: FastMCP):
-    """Lifespan context manager for server startup/shutdown."""
-    # Load configuration
+async def lifespan(server: FastMCP) -> AsyncIterator[None]:
     config = load_config()
-    source_names = [s.name for s in config.sources]
-    logger.info(f"Loaded configuration with {len(config.sources)} sources: {source_names}")
-
-    if not config.sources:
-        logger.warning(
-            "No documentation sources configured. Set LLMDOC_SOURCES environment variable or create llmdoc.json"
-        )
-
-    # Initialize application
-    app = LLMDocApp.create(config)
-    logger.info(f"Initialized with {app.index.document_count} documents from {app.config.db_path}")
-
-    # Store app on server for middleware access
+    app = await asyncio.to_thread(LLMDocApp.create, config)
     server._llmdoc_app = app  # type: ignore[attr-defined]
-
-    # Check if any source needs refresh based on TTL
-    if config.skip_startup_refresh:
-        logger.info("Startup refresh disabled via config (skip_startup_refresh=True)")
-    elif config.sources:
-        stats = app.store.get_source_stats()
-        stats_by_name = {s["name"]: s for s in stats}
-        threshold = datetime.now() - timedelta(hours=config.refresh_interval_hours)
-
-        logger.info(
-            f"Staleness check: {len(stats)} sources in DB, "
-            f"threshold={threshold}, refresh_interval={config.refresh_interval_hours}h"
-        )
-        for s in stats:
-            logger.info(f"  DB source: name='{s['name']}', last_updated={s['last_updated']}")
-
-        # Determine if refresh is needed:
-        # - If we have NO data at all, refresh to populate
-        # - If any source WITH data is stale, refresh
-        # - Sources that never fetched successfully don't force refresh of others
-        needs_refresh = False
-        has_any_data = len(stats) > 0
-
-        if not has_any_data:
-            logger.info("No documents in database, triggering initial fetch")
-            needs_refresh = True
-        else:
-            for source in config.sources:
-                source_stat = stats_by_name.get(source.name)
-                if not source_stat or not source_stat.get("last_updated"):
-                    # Source never fetched - will be attempted during refresh
-                    # but don't force refresh just for this
-                    logger.info(f"Source '{source.name}' has no data in DB (may have failed to fetch)")
-                elif source_stat["last_updated"] < threshold:
-                    logger.info(
-                        f"Source '{source.name}' is stale "
-                        f"(last updated: {source_stat['last_updated']}, threshold: {threshold})"
-                    )
-                    needs_refresh = True
-                    break
-                else:
-                    logger.info(f"Source '{source.name}' is fresh (last updated: {source_stat['last_updated']})")
-
-        if needs_refresh:
-            logger.info("Scheduling background startup refresh...")
-            startup_refresh_task: asyncio.Task[None] | None = asyncio.create_task(_startup_refresh(app))
-        else:
-            logger.info("All sources with data are fresh, skipping startup refresh")
-            startup_refresh_task = None
-    else:
-        startup_refresh_task = None
-
-    # Start periodic refresh task
-    refresh_task = asyncio.create_task(periodic_refresh(app))
-
+    logger.info("Using %s with %d configured sources", app.store.path, len(config.sources))
+    refresh_task = asyncio.create_task(periodic_refresh(app)) if config.sources else None
     try:
         yield
     finally:
-        # Cancel startup refresh if still running
-        if startup_refresh_task is not None and not startup_refresh_task.done():
-            startup_refresh_task.cancel()
+        if refresh_task:
+            refresh_task.cancel()
             with suppress(asyncio.CancelledError):
-                await startup_refresh_task
-
-        refresh_task.cancel()
-        with suppress(asyncio.CancelledError):
-            await refresh_task
-
-        app.close()
+                await refresh_task
         delattr(server, "_llmdoc_app")
-        logger.info("Server shutdown complete")
 
 
 mcp = FastMCP(
@@ -197,24 +109,10 @@ async def search_docs(
     """
     await ctx.debug(f"Searching for: {query}")
 
-    # Lock to protect against store/index swap during refresh
-    async with refresh_lock:
-        results = app.index.search(query, limit=limit, source_filter=source)
-
-        return [
-            SearchResultItem(
-                title=r.title or "Untitled",
-                snippet=r.snippet,
-                url=r.doc_url,
-                source=r.source_name,
-                source_url=r.source_url,
-                score=round(r.score, 4),
-            )
-            for r in results
-        ]
+    return await asyncio.to_thread(app.store.search, query, limit, source)
 
 
-DEFAULT_CHUNK_SIZE = 50_000  # 50KB
+DEFAULT_CHUNK_SIZE = 50_000
 
 
 @mcp.tool(
@@ -228,11 +126,11 @@ DEFAULT_CHUNK_SIZE = 50_000  # 50KB
 )
 async def get_doc(
     url: Annotated[str, Field(description="The URL of the document (as returned by search_docs)")],
-    offset: Annotated[int, Field(description="Start position in bytes (for pagination)", ge=0)] = 0,
+    offset: Annotated[int, Field(description="Start position in characters", ge=0)] = 0,
     limit: Annotated[
         int,
         Field(
-            description="Max bytes to return (default 50000, max 100000)",
+            description="Max characters to return (default 50000, max 100000)",
             ge=1000,
             le=100_000,
         ),
@@ -242,38 +140,22 @@ async def get_doc(
 ) -> DocumentResult:
     """Get document content with pagination support for large documents.
 
-    For documents larger than 50KB, use offset/limit to paginate through content.
+    For documents larger than 50000 characters, use offset and limit to read one page at a time.
     The response includes has_more=True if more content is available.
     For targeted retrieval, use get_doc_excerpt instead.
 
     Args:
-        url: The URL of the document (as returned by search_docs).
-        offset: Start position in bytes (default: 0).
-        limit: Max bytes to return per call (default: 50000, max: 100000).
+        url: The URL of the document.
+        offset: Start position in characters.
+        limit: Maximum number of characters per page.
 
     Returns:
         Document with content chunk, pagination metadata (offset, length, total_length, has_more).
     """
-    # Lock to protect against store/index swap during refresh
-    async with refresh_lock:
-        doc = app.store.get_document_by_url(url)
-        if not doc:
-            raise ToolError(f"Document not found: {url}")
-
-        total_length = len(doc.content)
-        chunk = doc.content[offset : offset + limit]
-
-        return DocumentResult(
-            title=doc.title or "Untitled",
-            content=chunk,
-            url=doc.doc_url,
-            source=doc.source_name,
-            source_url=doc.source_url,
-            offset=offset,
-            length=len(chunk),
-            total_length=total_length,
-            has_more=(offset + len(chunk)) < total_length,
-        )
+    try:
+        return await asyncio.to_thread(app.store.get_doc, url, offset, limit)
+    except LookupError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -308,41 +190,10 @@ async def get_doc_excerpt(
         Document metadata with list of relevant excerpts, each containing
         content, position, and relevance score.
     """
-    # Lock to protect against store/index swap during refresh
-    async with refresh_lock:
-        doc = app.store.get_document_by_url(url)
-        if not doc:
-            raise ToolError(f"Document not found: {url}")
-
-        # Search within document
-        results = app.index.search_within_document(url, query, top_k=max_chunks)
-        if not results:
-            raise ToolError(f"No relevant excerpts found for query: {query}")
-
-        # Expand context and build excerpts
-        excerpts: list[ExcerptItem] = []
-        content = doc.content
-        for chunk, score in results:
-            start = max(0, chunk.start_pos - context_chars)
-            end = min(len(content), chunk.start_pos + len(chunk.content) + context_chars)
-
-            excerpts.append(
-                ExcerptItem(
-                    content=content[start:end],
-                    start_pos=start,
-                    end_pos=end,
-                    score=round(score, 4),
-                )
-            )
-
-        return DocumentExcerptResult(
-            title=doc.title or "Untitled",
-            url=doc.doc_url,
-            source=doc.source_name,
-            source_url=doc.source_url,
-            total_length=len(content),
-            excerpts=excerpts,
-        )
+    try:
+        return await asyncio.to_thread(app.store.get_doc_excerpt, url, query, max_chunks, context_chars)
+    except LookupError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(
@@ -366,21 +217,7 @@ async def list_sources(
     Returns:
         List of sources with name, url, doc_count, and last_updated.
     """
-    # Brief lock to protect against store connection swap during refresh
-    # (only blocks during ~10ms atomic swap phase, not during fetch/write)
-    async with refresh_lock:
-        stats = app.store.get_source_stats()
-    stats_by_name = {s["name"]: s for s in stats}
-
-    return [
-        SourceInfo(
-            name=source.name,
-            url=source.url,
-            doc_count=stats_by_name.get(source.name, {}).get("doc_count", 0),
-            last_updated=stats_by_name.get(source.name, {}).get("last_updated"),
-        )
-        for source in app.config.sources
-    ]
+    return await asyncio.to_thread(app.store.stats)
 
 
 @mcp.tool(

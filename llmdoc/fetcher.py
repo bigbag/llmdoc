@@ -1,18 +1,20 @@
-"""Document fetching logic for llms.txt and markdown files."""
+"""Download documentation from direct URLs and llms.txt lists."""
 
 import asyncio
 import re
-from dataclasses import dataclass
-from urllib.parse import urljoin, urlparse
+from dataclasses import dataclass, field
+from urllib.parse import urldefrag, urljoin, urlparse
 
 import httpx
 from markdownify import markdownify
 
+from .config import Source
+
+MAX_INDEX_DEPTH = 10
+
 
 @dataclass
 class DocLink:
-    """A link extracted from llms.txt."""
-
     title: str
     url: str
     description: str | None = None
@@ -20,212 +22,105 @@ class DocLink:
 
 @dataclass
 class FetchedDocument:
-    """A fetched document."""
-
     url: str
     title: str | None
     content: str
 
 
+@dataclass
+class SourceBatch:
+    source: Source
+    documents: list[FetchedDocument] = field(default_factory=list)
+    errors: list[str] = field(default_factory=list)
+
+
 class DocumentFetcher:
-    """Fetches documents from URLs and llms.txt files."""
-
     def __init__(self, timeout: float = 30.0, max_concurrent: int = 5) -> None:
-        """Initialize the fetcher.
-
-        Args:
-            timeout: HTTP request timeout in seconds.
-            max_concurrent: Maximum number of concurrent document fetches.
-        """
         self.timeout = timeout
         self.max_concurrent = max_concurrent
         self._semaphore = asyncio.Semaphore(max_concurrent)
 
-    async def fetch_url(self, url: str) -> str:
-        """Fetch content from a URL.
-
-        Args:
-            url: The URL to fetch.
-
-        Returns:
-            The content as a string.
-
-        Raises:
-            httpx.HTTPError: If the request fails.
-        """
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-            return response.text
-
     def parse_llms_txt(self, content: str, base_url: str) -> list[DocLink]:
-        """Parse an llms.txt file and extract document links.
-
-        The llms.txt format uses markdown with:
-        - H1 for project name
-        - Blockquote for summary
-        - H2 sections with lists of links
-
-        Args:
-            content: The llms.txt content.
-            base_url: The base URL for resolving relative links.
-
-        Returns:
-            List of document links.
-        """
-        links: list[DocLink] = []
-
-        # Match markdown links: [title](url) or [title](url): description
-        link_pattern = re.compile(r"\[([^\]]+)\]\(([^)]+)\)(?:\s*:\s*(.+?))?(?:\n|$)")
-
-        for match in link_pattern.finditer(content):
-            title = match.group(1).strip()
-            url = match.group(2).strip()
-            description = match.group(3).strip() if match.group(3) else None
-
-            # Resolve relative URLs
-            absolute_url = urljoin(base_url, url)
-
-            links.append(DocLink(title=title, url=absolute_url, description=description))
-
-        return links
+        base_url = urldefrag(base_url).url
+        links: dict[str, DocLink] = {}
+        for match in re.finditer(r"\[([^\]]+)\]\(([^)]+)\)(?:[ \t]*:[ \t]*(.+))?", content):
+            title, href, description = match.groups()
+            url = urldefrag(urljoin(base_url, href.strip())).url
+            if url != base_url and url not in links:
+                links[url] = DocLink(title.strip(), url, description.strip() if description else None)
+        return list(links.values())
 
     def _is_markdown_url(self, url: str) -> bool:
-        """Check if URL points to a markdown file."""
-        parsed = urlparse(url)
-        path = parsed.path.lower()
-        return path.endswith(".md") or path.endswith(".markdown")
+        return urlparse(url).path.lower().endswith((".md", ".markdown"))
 
     def _is_text_url(self, url: str) -> bool:
-        """Check if URL points to a plain text file."""
-        parsed = urlparse(url)
-        path = parsed.path.lower()
-        return path.endswith(".txt")
+        return urlparse(url).path.lower().endswith(".txt")
+
+    def is_llms_txt_url(self, url: str) -> bool:
+        path = urlparse(url).path.lower()
+        return path.endswith("/llms.txt") or ("/_llms/" in path and path.endswith(".txt"))
 
     def _is_html(self, content: str) -> bool:
-        """Check if content appears to be HTML based on content inspection."""
-        # Simple heuristic: check for common HTML tags
         return bool(re.search(r"<(!DOCTYPE|html|head|body)", content, re.IGNORECASE))
 
     def _extract_title_from_markdown(self, content: str) -> str | None:
-        """Extract the first H1 title from markdown content."""
         match = re.search(r"^#\s+(.+?)$", content, re.MULTILINE)
         return match.group(1).strip() if match else None
 
     def _convert_html_to_markdown(self, html: str) -> str:
-        """Convert HTML content to markdown."""
         return markdownify(html, heading_style="ATX", strip=["script", "style"])
 
-    async def fetch_document(self, url: str) -> FetchedDocument:
-        """Fetch a document and convert to markdown if needed.
-
-        Args:
-            url: The document URL.
-
-        Returns:
-            The fetched document.
-
-        Raises:
-            httpx.HTTPError: If the request fails.
-        """
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
-            response = await client.get(url)
-            response.raise_for_status()
-
-            content = response.text
-            content_type = response.headers.get("content-type", "")
-
-            if self._is_markdown_url(url) or self._is_text_url(url) or "text/markdown" in content_type:
-                pass
-            elif "text/html" in content_type or self._is_html(content):
-                content = self._convert_html_to_markdown(content)
-
-            # Extract title
-            title = self._extract_title_from_markdown(content)
-
-            return FetchedDocument(url=url, title=title, content=content)
-
-    async def _fetch_with_limit(self, url: str) -> FetchedDocument:
-        """Fetch a document with concurrency limiting.
-
-        Args:
-            url: The document URL.
-
-        Returns:
-            The fetched document.
-
-        Raises:
-            httpx.HTTPError: If the request fails.
-        """
+    async def _get(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
+        if urlparse(url).scheme not in ("http", "https"):
+            raise ValueError("Expected an HTTP or HTTPS URL")
         async with self._semaphore:
-            return await self.fetch_document(url)
+            response = await client.get(url)
+            return response.raise_for_status()
 
-    async def fetch_llms_txt(self, url: str) -> list[DocLink]:
-        """Fetch and parse an llms.txt file.
+    async def _fetch(self, client: httpx.AsyncClient, link: DocLink) -> FetchedDocument | list[DocLink]:
+        response = await self._get(client, link.url)
+        text = response.text
+        if self.is_llms_txt_url(link.url):
+            links = self.parse_llms_txt(text, str(response.url))
+            if not links:
+                raise ValueError("No document links in llms.txt")
+            return links
+        content_type = response.headers.get("content-type", "")
+        plain = self._is_markdown_url(link.url) or self._is_text_url(link.url) or "text/markdown" in content_type
+        if not plain and ("text/html" in content_type or self._is_html(text)):
+            text = await asyncio.to_thread(self._convert_html_to_markdown, text)
+        if not text.strip():
+            raise ValueError("Empty document")
+        return FetchedDocument(link.url, self._extract_title_from_markdown(text) or link.title or None, text)
 
-        Args:
-            url: The URL of the llms.txt file.
+    async def _source(self, client: httpx.AsyncClient, source: Source) -> SourceBatch:
+        batch = SourceBatch(source)
+        links = [DocLink("", source.url)]
+        seen = {source.url.partition("#")[0]}
+        for _ in range(MAX_INDEX_DEPTH + 1):
+            results = await asyncio.gather(*(self._fetch(client, link) for link in links), return_exceptions=True)
+            pending = []
+            for link, result in zip(links, results, strict=True):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, BaseException):
+                    batch.errors.append(f"Failed to fetch {link.url}: {result}")
+                elif isinstance(result, FetchedDocument):
+                    batch.documents.append(result)
+                else:
+                    for child in result:
+                        if child.url not in seen:
+                            seen.add(child.url)
+                            pending.append(child)
+            if not pending:
+                break
+            links = pending
+        else:
+            batch.errors.append(f"Too many nested indexes in {source.url}")
+        if not batch.documents and not batch.errors:
+            batch.errors.append(f"No document links in {source.url}")
+        return batch
 
-        Returns:
-            List of document links from the llms.txt.
-
-        Raises:
-            httpx.HTTPError: If the request fails.
-        """
-        content = await self.fetch_url(url)
-        return self.parse_llms_txt(content, url)
-
-    def is_llms_txt_url(self, url: str) -> bool:
-        """Check if a URL points to an llms.txt file."""
-        parsed = urlparse(url)
-        return parsed.path.endswith("llms.txt") or parsed.path.endswith("/llms.txt")
-
-    async def fetch_all_from_source(self, source_url: str) -> tuple[list[FetchedDocument], list[str]]:
-        """Fetch all documents from a source URL.
-
-        If the URL is an llms.txt file, fetch all linked documents.
-        Otherwise, fetch the URL directly as a document.
-
-        Documents are fetched concurrently with a limit of max_concurrent
-        simultaneous requests to avoid overwhelming target servers.
-
-        Args:
-            source_url: The source URL (llms.txt or direct document).
-
-        Returns:
-            Tuple of (list of fetched documents, list of error messages).
-        """
-        documents: list[FetchedDocument] = []
-        errors: list[str] = []
-
-        try:
-            if self.is_llms_txt_url(source_url):
-                # Fetch llms.txt and then all linked documents
-                links = await self.fetch_llms_txt(source_url)
-
-                # Fetch documents concurrently with semaphore limiting
-                tasks = [self._fetch_with_limit(link.url) for link in links]
-                results = await asyncio.gather(*tasks, return_exceptions=True)
-
-                # Process results
-                for link, result in zip(links, results, strict=True):
-                    if isinstance(result, BaseException):
-                        errors.append(f"Failed to fetch {link.url}: {result}")
-                    else:
-                        # Use the link title if document doesn't have one
-                        if not result.title:
-                            result = FetchedDocument(
-                                url=result.url,
-                                title=link.title,
-                                content=result.content,
-                            )
-                        documents.append(result)
-            else:
-                # Fetch as a direct document
-                doc = await self.fetch_document(source_url)
-                documents.append(doc)
-
-        except Exception as e:
-            errors.append(f"Failed to fetch source {source_url}: {e}")
-
-        return documents, errors
+    async def fetch_sources(self, sources: list[Source]) -> list[SourceBatch]:
+        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+            return list(await asyncio.gather(*(self._source(client, source) for source in sources)))
