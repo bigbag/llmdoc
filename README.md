@@ -62,6 +62,8 @@ python -c "import sqlite3; print(sqlite3.sqlite_version)"
 
 If your version lacks the fix, update the SQLite library or use a Python build with a fixed version. Restart all clients after the update.
 
+LLMDoc 1.0 uses HTTPX2 and the system trust store for HTTPS. If your documentation server uses a private certificate authority, add it to the system trust store or set `SSL_CERT_FILE` for the server process.
+
 On first use, the server updates the existing SQLite search index for Unicode matching. It keeps the original documents and their character offsets. Stop older clients before you open the cache with the new version.
 
 **Upgrading from DuckDB:** The server builds a new index from your sources. It leaves `~/.llmdoc/index.db` alone. If you set a custom database path, choose a new file. The server does not convert the old file. FTS5 is required. The `enable_fts` option no longer applies.

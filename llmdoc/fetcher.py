@@ -5,7 +5,7 @@ import re
 from dataclasses import dataclass, field
 from urllib.parse import urldefrag, urljoin, urlparse
 
-import httpx
+import httpx2
 from markdownify import markdownify
 
 from .config import Source
@@ -112,14 +112,14 @@ class DocumentFetcher:
     def _convert_html_to_markdown(self, html: str) -> str:
         return markdownify(html, heading_style="ATX", strip=["script", "style"])
 
-    async def _get(self, client: httpx.AsyncClient, url: str) -> httpx.Response:
+    async def _get(self, client: httpx2.AsyncClient, url: str) -> httpx2.Response:
         if urlparse(url).scheme not in ("http", "https"):
             raise ValueError("Expected an HTTP or HTTPS URL")
         async with self._semaphore:
             response = await client.get(url)
             return response.raise_for_status()
 
-    async def _fetch(self, client: httpx.AsyncClient, link: DocLink) -> FetchedDocument | _Listing:
+    async def _fetch(self, client: httpx2.AsyncClient, link: DocLink) -> FetchedDocument | _Listing:
         response = await self._get(client, link.url)
         text = response.text
         if self.is_llms_txt_url(link.url):
@@ -137,7 +137,7 @@ class DocumentFetcher:
             raise ValueError("Empty document")
         return FetchedDocument(link.url, self._extract_title_from_markdown(text) or link.title or None, text)
 
-    async def _source(self, client: httpx.AsyncClient, source: Source) -> SourceBatch:
+    async def _source(self, client: httpx2.AsyncClient, source: Source) -> SourceBatch:
         batch = SourceBatch(source)
         initial_url = source.url.partition("#")[0]
         links = [DocLink("", initial_url)]
@@ -169,5 +169,5 @@ class DocumentFetcher:
         return batch
 
     async def fetch_sources(self, sources: list[Source]) -> list[SourceBatch]:
-        async with httpx.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
+        async with httpx2.AsyncClient(timeout=self.timeout, follow_redirects=True) as client:
             return list(await asyncio.gather(*(self._source(client, source) for source in sources)))

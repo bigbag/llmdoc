@@ -7,7 +7,7 @@ import threading
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
 
-import httpx
+import httpx2
 import pytest
 from fastmcp import Client
 
@@ -30,7 +30,7 @@ async def test_successive_refreshes(config, http_transport):
     content = "initial"
 
     def serve(request):
-        return httpx.Response(200, text=content if str(request.url) == url else "[Doc](doc.md)")
+        return httpx2.Response(200, text=content if str(request.url) == url else "[Doc](doc.md)")
 
     http_transport(serve)
     await do_refresh(writer)
@@ -59,7 +59,7 @@ async def test_empty_nested_list_keeps_cached_pages(config, http_transport):
         "/intro.md": "Intro",
         "/tool.md": "Create a tool",
     }
-    http_transport(lambda request: httpx.Response(200, text=pages[request.url.path]))
+    http_transport(lambda request: httpx2.Response(200, text=pages[request.url.path]))
     await do_refresh(app)
     pages["/_llms/build.txt"] = "[Top](#top)"
     pages["/intro.md"] = "Updated"
@@ -81,7 +81,7 @@ async def test_competing_refresh(config, http_transport):
         if calls == 1:
             started.set()
             await asyncio.Event().wait()
-        return httpx.Response(200, text="[Doc](doc.md)")
+        return httpx2.Response(200, text="[Doc](doc.md)")
 
     http_transport(serve)
     primary = asyncio.create_task(do_refresh(writer, force=False))
@@ -116,7 +116,7 @@ assert asyncio.run(do_refresh(app)).skipped
 async def test_cancel_writer(config, http_transport, monkeypatch, fail):
     config.sources[0].url = "https://example.org/page.md"
     writer, reader = LLMDocApp.create(config), LLMDocApp.create(config)
-    http_transport(lambda request: httpx.Response(200, text="original"))
+    http_transport(lambda request: httpx2.Response(200, text="original"))
     await do_refresh(writer)
     published = writer.store.publish
     started = asyncio.Event()
@@ -154,7 +154,7 @@ async def test_cancel_writer(config, http_transport, monkeypatch, fail):
 @pytest.mark.asyncio
 async def test_publisher_failure_propagates_without_cancellation(config, http_transport, monkeypatch):
     app = LLMDocApp.create(config)
-    http_transport(lambda request: httpx.Response(200, text="[Doc](doc.md)"))
+    http_transport(lambda request: httpx2.Response(200, text="[Doc](doc.md)"))
 
     def fail(batches):
         raise OSError("disk full")
@@ -177,7 +177,7 @@ async def test_periodic_refresh_retries_lock_contention(config, http_transport, 
         if request.url.path == "/first.md":
             started.set()
             await release.wait()
-        return httpx.Response(200, text=request.url.path)
+        return httpx2.Response(200, text=request.url.path)
 
     async def sleep(delay):
         await sleeps.put(delay)
@@ -218,7 +218,7 @@ async def test_periodic_refresh_skips_startup(config, http_transport, monkeypatc
         await sleeps.put(delay)
         await resume.acquire()
 
-    http_transport(lambda request: httpx.Response(200, text="[Doc](doc.md)"))
+    http_transport(lambda request: httpx2.Response(200, text="[Doc](doc.md)"))
     monkeypatch.setattr("llmdoc.refresh.asyncio.sleep", sleep)
     task = asyncio.create_task(periodic_refresh(app))
     try:
@@ -237,7 +237,7 @@ async def test_periodic_refresh_skips_startup(config, http_transport, monkeypatc
 async def test_automatic_refresh(config, http_transport):
     app = LLMDocApp.create(config)
     responses = iter(["[Page](doc.md)", "saved", "", "[Page](doc.md)", "changed"])
-    http_transport(lambda request: httpx.Response(200, text=next(responses)))
+    http_transport(lambda request: httpx2.Response(200, text=next(responses)))
     await do_refresh(app, force=False)
     assert (await do_refresh(app, force=False)).skipped
     assert (await do_refresh(app)).errors
@@ -255,7 +255,7 @@ async def test_automatic_refresh_legacy_and_utc_timestamps(config, http_transpor
     config.sources[0].url = "https://example.org/doc.md"
     app = LLMDocApp.create(config)
     content = "saved"
-    http_transport(lambda request: httpx.Response(200, text=content))
+    http_transport(lambda request: httpx2.Response(200, text=content))
     await do_refresh(app)
     last_updated = datetime.now(UTC) if aware else datetime.now()
     if stale:
@@ -273,7 +273,7 @@ async def test_mcp_tools(config, monkeypatch, http_transport):
     config.skip_startup_refresh = True
     monkeypatch.setattr("llmdoc.server.load_config", lambda: config)
     http_transport(
-        lambda request: httpx.Response(200, text="[API](api.md)" if request.url.path == "/llms.txt" else "café")
+        lambda request: httpx2.Response(200, text="[API](api.md)" if request.url.path == "/llms.txt" else "café")
     )
     async with Client(mcp) as client:
         assert (await client.call_tool("list_sources", {})).structured_content["result"][0]["doc_count"] == 0

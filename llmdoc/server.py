@@ -7,9 +7,8 @@ from contextlib import asynccontextmanager, suppress
 from typing import Annotated, Any
 
 from fastmcp import FastMCP
-from fastmcp.dependencies import CurrentContext, Depends
+from fastmcp.dependencies import Depends
 from fastmcp.exceptions import ToolError
-from fastmcp.server.context import Context
 from pydantic import Field
 
 from .app import LLMDocApp
@@ -91,7 +90,6 @@ async def search_docs(
         str | None,
         Field(description="Optional source name to filter results (e.g., 'fast_mcp', 'pydantic_ai')"),
     ] = None,
-    ctx: Context = CurrentContext(),
     app: LLMDocApp = Depends(get_app),
 ) -> list[SearchResultItem]:
     """Search documentation and return relevant passages with source URLs.
@@ -107,8 +105,6 @@ async def search_docs(
     Returns:
         List of search results with title, snippet, url, source (name), source_url, and score.
     """
-    await ctx.debug(f"Searching for: {query}")
-
     return await asyncio.to_thread(app.store.search, query, limit, source)
 
 
@@ -135,7 +131,6 @@ async def get_doc(
             le=100_000,
         ),
     ] = DEFAULT_CHUNK_SIZE,
-    ctx: Context = CurrentContext(),
     app: LLMDocApp = Depends(get_app),
 ) -> DocumentResult:
     """Get document content with pagination support for large documents.
@@ -172,7 +167,6 @@ async def get_doc_excerpt(
     query: Annotated[str, Field(description="Query to find relevant sections within the document")],
     max_chunks: Annotated[int, Field(description="Maximum chunks to return", ge=1, le=20)] = 5,
     context_chars: Annotated[int, Field(description="Extra context chars around each chunk", ge=0, le=2000)] = 500,
-    ctx: Context = CurrentContext(),
     app: LLMDocApp = Depends(get_app),
 ) -> DocumentExcerptResult:
     """Get relevant excerpts from a large document matching a query.
@@ -206,7 +200,6 @@ async def get_doc_excerpt(
     tags={"metadata", "sources"},
 )
 async def list_sources(
-    ctx: Context = CurrentContext(),
     app: LLMDocApp = Depends(get_app),
 ) -> list[SourceInfo]:
     """List all configured documentation sources with their statistics.
@@ -231,7 +224,6 @@ async def list_sources(
     tags={"admin", "refresh"},
 )
 async def refresh_sources(
-    ctx: Context = CurrentContext(),
     app: LLMDocApp = Depends(get_app),
 ) -> RefreshResult:
     """Manually trigger a refresh of all documentation sources.

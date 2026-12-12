@@ -3,7 +3,7 @@
 from functools import partial
 from pathlib import Path
 
-import httpx
+import httpx2
 import pytest
 
 from llmdoc.config import Config, Source
@@ -45,8 +45,8 @@ def sample_config(temp_db_path: str, sample_sources: list[Source]) -> Config:
 @pytest.fixture
 def http_transport(monkeypatch):
     def install(handler):
-        client = partial(httpx.AsyncClient, transport=httpx.MockTransport(handler))
-        monkeypatch.setattr(httpx, "AsyncClient", client)
+        client = partial(httpx2.AsyncClient, transport=httpx2.MockTransport(handler))
+        monkeypatch.setattr(httpx2, "AsyncClient", client)
 
     return install
 
