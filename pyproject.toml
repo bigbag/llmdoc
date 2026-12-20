@@ -4,16 +4,16 @@ build-backend = "uv_build"
 
 [project]
 name = "llmdoc"
-version = "1.0.0"
+version = "1.0.1"
 description = "MCP server with RAG for llms.txt documentation"
 readme = "README.md"
-license = "MIT"
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE", "LICENSE-MIT"]
 requires-python = ">=3.11.5"
 authors = [{ name = "Pavel Liashkov", email = "pavel.liashkov@protonamil.com" }]
 keywords = ["mcp", "llms-txt", "documentation", "rag", "bm25"]
 classifiers = [
     "Development Status :: 4 - Beta",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",

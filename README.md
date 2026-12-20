@@ -4,7 +4,7 @@
 [![pypi](https://img.shields.io/pypi/v/llmdoc.svg)](https://pypi.python.org/pypi/llmdoc)
 [![downloads](https://img.shields.io/pypi/dm/llmdoc.svg)](https://pypistats.org/packages/llmdoc)
 [![versions](https://img.shields.io/pypi/pyversions/llmdoc.svg)](https://github.com/bigbag/llmdoc)
-[![license](https://img.shields.io/github/license/bigbag/llmdoc.svg)](https://github.com/bigbag/llmdoc/blob/master/LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/bigbag/llmdoc/blob/main/LICENSE)
 
 MCP server for llms.txt documentation. Search local documentation with SQLite FTS5 while the server updates the cache in the background.
 
@@ -284,4 +284,4 @@ An unavailable or empty list does not erase cached pages. If a download fails, t
 
 ## License
 
-MIT License - see [LICENSE](LICENSE) file.
+[MITNC-1.0](LICENSE). The [original MIT notice](LICENSE-MIT) applies to upstream material.
